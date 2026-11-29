@@ -7,7 +7,8 @@
 # 省电（v1.5+）：轮询间隔按场景自适应，不再死守 3 秒
 #   旁路中 / 快到阈值 → POLL（3s）   要精确停充、要发现拔线
 #   插着电、离阈值还远 → POLL×5（15s） 电量涨得慢
-#   没插电           → POLL×20（60s） 这时什么都做不了，只需发现"插上了"
+#   没插电           → POLL（30s）   这时什么都做不了，只需发现"插上了"
+#                                      （以前是 POLL×2，配合 watch 轮询后改回 POLL）
 #
 # 唤醒（v1.5+）：WebUI 改配置会发 SIGUSR1，nap 立刻被打断重新裁决，
 # 不用等睡满一个周期。
@@ -36,21 +37,18 @@ LAST_STATUS=""
 # 重裁决只应该由"用户改了阈值"触发；否则启动时电量刚好在阈值下一格（79/80），
 # 会被判成"该充电"，和驱动的补电行为打架，变成 79↔80 反复横跳。
 LAST_EN=$THRESHOLD_ON
-LAST_DI=$THRESHOLD_OFF
 LAST_SMART=""
 LAST_IDLE=""
-# 通知用：记上一轮的「在充电 / 已充满 / 插着电」。
+# 通知用：记上一轮的「已充满 / 插着电 / 在旁路」。
 # 空串 = 还没测过，首轮只初始化不弹（否则每次开机都先弹一条假状态）。
-LAST_CHG=""
 LAST_FULL=""
 LAST_ONCH=""
-# 自动阈值模式下的区间：high=电量已超停充阈值，mid=落在恢复点~停充点之间。
-# 只在区间发生变化时提醒，否则每轮都弹一条会把通知栏刷成滚动条。
-LAST_ZONE=""
-# do_off 已经发过「已恢复充电」时置 1：同一次跳变不要再补一条「开始充电」，
-# 否则通知栏里后一条会把前一条盖掉，用户只看到"开始充电 75%"，反而不知道是
-# 旁路退出了。这个标记在真正开始充电那一轮消费掉。
-OFF_NOTIFIED=0
+LAST_BP=""
+# 通知用：记上一轮的 ENABLED/MODE，用来识别「用户刚手动切换过」。
+# 空串 = 首轮，不判定（首轮本来也不发通知）。
+LAST_ENABLED=""
+LAST_MODE=""
+MANUAL_TICK=0
 BOOT_TICKS=0
 SLEEP_PID=""
 
@@ -70,6 +68,8 @@ echo $$ > "$DATA_DIR/daemon.pid"
 on_exit() {
   _rc=$?
   if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null; fi
+  # 锁必须放掉：守护被停用/重启后还压着 CPU 不让睡，比通知失效严重得多
+  wakelock_off
   if [ "$BP" = "1" ]; then
     logi "=== daemon exit pid=$$ rc=$_rc → 复位 smart_chg ==="
     smart_clear
@@ -89,11 +89,27 @@ trap 'if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null; fi' USR1
 nap() {
   sleep "${1:-$IV}" &
   SLEEP_PID=$!
+  # 把 nap 里那个 sleep 的 pid 公布给 bg-watch：唤醒只能靠杀它，
+  # 而 pgrep -P 在本机列不出子进程、/proc/<pid>/task/<pid>/children 干脆不存在。
+  # 前半是自己的 pid，watch 会校验它 —— daemon 被强杀后文件会残留旧值，
+  # 光看 pid 有可能撞上被系统复用的无关进程，杀掉就是事故。
+  # 用 echo 内建写文件，不 fork（这脚本很在意每轮的 fork 数）。
+  echo "$$ $SLEEP_PID" > "$DATA_DIR/.sleep_pid" 2>/dev/null
+  # 封住唤醒丢失的最后一段窗口：主循环收尾查 .wake 与这里写 .sleep_pid 之间，
+  # 如果正好插拔一次，watch 读到的是上一轮留下的 "$$ 0"（表示不在 nap）→ 它不杀 sleep，
+  # 只落一个 .wake。于是这一轮照样睡满 IV，.wake 要等到下一轮开头才被看到 ——
+  # 旁路中 IV 是 30s，用户看到的就是「插了电没反应」。
+  # 写完之后再查一次，有标志就自己把 sleep 杀掉，nap 立刻返回、马上重跑一轮。
+  if [ -f "$DATA_DIR/.wake" ]; then
+    kill "$SLEEP_PID" 2>/dev/null
+  fi
   wait "$SLEEP_PID" 2>/dev/null
   SLEEP_PID=""
+  # 0 = 当前不在 nap（正在跑一轮）。保留文件只改内容，省掉一次 rm 的 fork。
+  echo "$$ 0" > "$DATA_DIR/.sleep_pid" 2>/dev/null
 }
 
-logi "=== daemon start $MODVER pid=$$ backend=$BACKEND mode=$MODE thr=$THRESHOLD_ON/$THRESHOLD_OFF poll=$POLL ==="
+logi "=== daemon start $MODVER pid=$$ backend=$BACKEND mode=$MODE thr=$THRESHOLD_ON poll=$POLL ==="
 
 # 启动时无条件重置 BP，让主循环按当前电量重新裁决：
 # bp_on 只是我们自己的记账，而 smart_chg 是驱动级状态，进程退出时被 on_exit 清掉后，
@@ -102,9 +118,9 @@ logi "=== daemon start $MODVER pid=$$ backend=$BACKEND mode=$MODE thr=$THRESHOLD
 #
 # 但反向的情况才是致命的：上一任守护被 SIGKILL / LMK 杀掉时 on_exit 根本没跑，
 # 驱动里的停充位还武装着、bp_on 也是 1。这时只清记账不清驱动，就留下
-# "驱动在停充、界面说没旁路"的僵尸态；而电量一旦落在滞回区
-# （THRESHOLD_OFF < 电量 < THRESHOLD_ON），WANT 取 BP=0，do_on/do_off 两支都不进，
-# 手机就一直不充电。所以 bp_on=1 时先松一次驱动再重置记账。
+# "驱动在停充、界面说没旁路"的僵尸态；而电量一旦跌到停充阈值以下，
+# WANT 取 BP=0，do_on/do_off 两支都不进，手机就一直不充电。
+# 所以 bp_on=1 时先松一次驱动再重置记账。
 if [ "$BP" = "1" ]; then
   logi "startup: 残留 bp_on=1（上个守护可能被强杀）→ 先复位 smart_chg"
   smart_clear
@@ -116,7 +132,7 @@ BP=0; write_bp 0
 # 抢先写就会给磁贴画出一帧 "MODE=force_on 但 BP=0" 的假状态。
 # 副本交给主循环：每轮执行完都刷（见下面的 BOOT_TICKS 判断）。
 
-push_ui "旁路供电守护已启动"
+# 守护启动不通知（用户要求手动切换/启停一律安静）
 
 wait_stopped() {
   i=0
@@ -140,6 +156,22 @@ wait_charging() {
   return 1
 }
 
+# 「停充位松开、电池重新进电」——和 is_stopped 互为反面。
+# do_off 以前等的是 wait_charging（要求负电流 >300mA），但电量贴着阈值时恢复充电
+# 本身就只有涓流，24 秒等不到 → 又 smart_clear 一次再 sleep 4，一次「旁路→充电」
+# 要 30 秒才完成，观感就是「点了恢复，半天没动静」。
+# 现在只要不再处于停充态就算恢复（停充位已松、电流离开停充区）。
+wait_resumed() {
+  i=0
+  while [ "$i" -lt "$1" ]; do
+    sleep 2
+    batt_info
+    is_stopped || return 0
+    i=$((i + 1))
+  done
+  return 1
+}
+
 do_on() {
   batt_info
   # 没插电就别试了：写进去也停不了（本来就没在充），wait_stopped 必然等满 16 秒，
@@ -151,8 +183,11 @@ do_on() {
   lvl=$(smart_target_level)
   if smart_set "$lvl" && wait_stopped "$VERIFY_ON_TRIES"; then
     BP=1; write_bp 1
+    ACT=1
     logi "BP ON smartchg level=$lvl now=$LEVEL cur=$CUR"
-    push_ui "已开启旁路电量 ${lvl}%"
+    # 通知不在这里发：文案取决于「这轮是插电跳变还是充电中爬到阈值」，
+    # 只有主循环知道，统一由它执行完发一条（见「通知（二）」）。
+    # 在这里发的话，reassert 顺带调用 do_on 时又会冒出一条。
     return 0
   fi
   logi "smart_set no effect (cur=$CUR status=$STATUS)"
@@ -169,7 +204,7 @@ do_on() {
       BACKEND=input_suspend
       save_conf
       BP=1; write_bp 1
-      push_ui "已断充（兜底，非旁路）· 电量 ${LEVEL}%"
+      ACT=3
       return 0
     fi
     suspend_off
@@ -195,23 +230,19 @@ do_off() {
   BP=0; write_bp 0
 
   # 拔了电就别等它"充上"了（拔着电永远等不到，会白等 20 多秒）
+  # 拔电不弹通知（用户明确要求）：只记日志。
   if ! on_charger; then
     logi "BP OFF (unplugged) level=$LEVEL"
-    push_ui "已拔电，旁路解除"
     return 0
   fi
 
-  if wait_charging "$VERIFY_OFF_TRIES"; then
+  if wait_resumed "$VERIFY_OFF_TRIES"; then
     logi "BP OFF level=$LEVEL cur=$CUR (charging resumed)"
-    OFF_NOTIFIED=1
-    push_ui "已恢复充电"
   else
     logi "BP OFF but not charging yet (cur=$CUR status=$STATUS) → 再补一次"
     smart_clear
     sleep 4
     batt_info
-    OFF_NOTIFIED=1
-    push_ui "已恢复充电"
   fi
   return 0
 }
@@ -229,16 +260,34 @@ next_interval() {
   [ "$_fast" -lt 3 ] && _fast=3
   # 开机后头 30 轮用快节奏（约 90 秒）：PD 还没协商完，容易误判"没插电"
   if [ "$BOOT_TICKS" -le 30 ]; then IV=$_fast; return; fi
-  # 没插电 / 功能关：两倍巡检周期（反正 watch 会在插拔时叫醒）
+  # 没插电 / 功能关：按巡检周期睡（不再 ×2）
+  # 以前没插电睡 60s，指望 watch 在插拔时把 nap 打断；但这台机 events buffer
+  # 是空的，watch 拿不到 battery_status 事件，60s 就成了「插上电最多等 60s 才反应」。
+  # 现在 watch 退化成 2s 轮询 usb/online，正常情况 2-3s 内就叫醒；
+  # 这里仍按 _p（30s）兜底，万一 watch 死了最坏也只慢 30s。
   if [ "$ENABLED" != "1" ] || [ "$ONCH" != "1" ]; then
-    if [ "$MODE" = "force_on" ]; then IV=$_fast; else IV=$((_p * 2)); fi
+    if [ "$MODE" = "force_on" ]; then IV=$_fast; else IV=$_p; fi
     return
   fi
-  if [ "$MODE" != "force_on" ]; then
+  # 只有 auto 才需要「快到阈值/过了阈值」这种快节奏。
+  # force_off 是终态（用户点了恢复正常充电），它插着电的时候读什么都是白读。
+  if [ "$MODE" = "auto" ]; then
     _d=$(( THRESHOLD_ON - LEVEL ))
-    # 只有"还没到但快到了"才用快档。旁路中 _d<=0，必须走慢档，
-    # 否则 CHECK_INTERVAL=120 时旁路中仍每 12 秒醒一次，白费电。
-    if [ "$_d" -ge 0 ] 2>/dev/null && [ "$_d" -le 3 ] 2>/dev/null; then
+    # 只有"还没到但快到了"才用快档（_d 必须是正数）：_d=0 表示正停在阈值上，
+    # 那时没有任何事要做，跟着快档走等于旁路中每 3 秒白醒一次。
+    if [ "$_d" -gt 0 ] 2>/dev/null && [ "$_d" -le 3 ] 2>/dev/null; then
+      IV=$_fast; return
+    fi
+    # 正好停在阈值上但还没停住：裁决 2026-11-29 改成 >= 之后，
+    # 「LEVEL == THRESHOLD_ON」就是该停的那一刻，必须用快档，
+    # 否则又要等满 30 秒，用户看到的还是「设 66 却充到 67、68」。
+    if [ "$_d" -eq 0 ] 2>/dev/null && [ "$BP" != "1" ]; then
+      IV=$_fast; return
+    fi
+    # 已经过阈值却没停住（上轮 do_on 失败、驱动还在协商）：也用快档重试。
+    # 以前这里只看 _d>=0，一到阈值就切回 30 秒一轮，失败一次要等半分钟以上，
+    # 用户观感就是「到阈值了还在充、通知迟迟不来」。
+    if [ "$BP" != "1" ] && [ "$_d" -lt 0 ] 2>/dev/null; then
       IV=$_fast; return
     fi
   fi
@@ -246,6 +295,9 @@ next_interval() {
 }
 
 while true; do
+  # watch 在插拔时落的待唤醒标志：这里读到就清掉，本轮照常跑（状态已是最新）
+  [ -f "$DATA_DIR/.wake" ] && rm -f "$DATA_DIR/.wake" 2>/dev/null
+
   # KernelSU 里"禁用"模块不会跑 uninstall.sh，只能靠这里自己退出并放开充电
   if [ -f "$MODDIR/disable" ]; then
     logi "检测到 disable 标记 → 恢复充电并退出"
@@ -257,63 +309,66 @@ while true; do
   find_bat
   batt_info
 
+  # ---- 手动切换检测 ----
+  # 用户点界面/磁贴改过 ENABLED 或 MODE 的那一轮，通知必须安静。
+  # 以前只抑制了「reassert / 拔电 / 守护启停」，漏了手动切换本身，于是同一个动作三种结果
+  # （用户 2026-11-29 报的 bug2/bug3）：
+  #   手动开阈值自动且电量已过阈值 → 冒出「已到阈值 X%，转旁路充电」
+  #   手动开阈值自动但电量未过阈值 → 不发
+  #   手动关回正常充电 → 不发
+  # 统一成「都不发」：手动操作时用户就盯着屏幕，磁贴/界面自己会变色反馈；
+  # 通知只留给用户没盯着的自动事件（充电中爬到阈值、插电跳变、充满）。
+  # 检测方式是对比上一轮的 ENABLED/MODE —— set ENABLED 1 会顺带写 MODE auto，
+  # flip 会写 force_on/force_off，所以三种手动操作都会让这两个值变化。
+  MANUAL_TICK=0
+  if [ -n "$LAST_ENABLED" ]; then
+    if [ "$LAST_ENABLED" != "$ENABLED" ] || [ "$LAST_MODE" != "$MODE" ]; then
+      MANUAL_TICK=1
+      logi "manual switch (ENABLED $LAST_ENABLED→$ENABLED MODE $LAST_MODE→$MODE) 本轮不发通知"
+    fi
+  fi
+  LAST_ENABLED=$ENABLED
+  LAST_MODE=$MODE
+
   ONCH=0
   on_charger && ONCH=1
 
-    # 恢复值必须明显低于开启值
-  if [ "$THRESHOLD_OFF" -ge "$THRESHOLD_ON" ] 2>/dev/null; then
-    THRESHOLD_OFF=$((THRESHOLD_ON - 5))
+  # 插着电就持锁：熄屏后 CPU 不进 suspend，sleep 才继续走，到阈值才有机会停充/发通知。
+  # 只在「插着电 + 功能开着」时持锁，拔电/关功能立刻放掉，平时待机不受影响。
+  if [ "$ONCH" = "1" ] && [ "$ENABLED" = "1" ]; then
+    wakelock_on
+  else
+    wakelock_off
   fi
 
-  # ---- 通知：只在跳变上发一条，其余轮次闭嘴 ----
-  # push_ui 在 do_on / do_off 里已经覆盖了「开旁路」「恢复充电」，
-  # 主循环这里补的是光靠那两处发不出来的：
-  #   ①插上电本来就在正常充电（没到停充阈值，谁都不用动）
-  #   ②一直充到 100%（全程没有状态翻转）
-  #   ③旁路中拔了又插（BP 一直是 1，不经过 on/off 翻转）
-  #   ④按阈值自动时电量落在两阈值之间 / 已经冲过头
-  # 电流 >300mA（is_charging）才算真在充；旁路停充时电流接近 0，天然为假。
-  _chg=0; is_charging && _chg=1
+  # ---- 通知（一）：充满 ----
+  # 文案规则（用户 2026-11-28 晚第三版定稿）：
+  #   插电：按本轮裁决完的最终状态只发一条（见下面的「通知（二）」），不再先发「正在充电」
+  #   阈值自动、充电中爬到设定值：「已到阈值 X%，转旁路充电」
+  #   充满：「已充满」；手动切换 / reassert / 拔电：一律不发
+  # 为什么插电文案要押后：以前这里先发「正在充电」，同一轮 do_on 成功又发
+  # 「正在旁路充电」，靠同 id 后发覆盖。屏幕上最后只剩一条，但通知事件已经弹了两次
+  # （提示音/横幅各一次），用户看到的就是「通知了两遍」。
+  # 首轮 LAST_* 为空只初始化不弹（防开机误报）。
   _full=0
   case "$STATUS" in Full*) _full=1 ;; esac
   [ "$LEVEL" -ge 100 ] 2>/dev/null && _full=1
 
-  # 区间只看自动阈值模式：high = 已超停充阈值（> ON），
-  # mid = 落在恢复点~停充点之间（OFF <= 电量 < ON）。
-  # 电量正好等于 ON 那一刻归 do_on 的「已开启旁路电量 X%」管，这里不重复报。
-  _zone=""
-  if [ "$ENABLED" = "1" ] && [ "$ONCH" = "1" ]; then
-    case "$MODE" in
-      force_on|force_off) ;;
-      *)
-        if [ "$LEVEL" -gt "$THRESHOLD_ON" ] 2>/dev/null; then
-          _zone="high"
-        elif [ "$LEVEL" -ge "$THRESHOLD_OFF" ] 2>/dev/null && [ "$LEVEL" -lt "$THRESHOLD_ON" ] 2>/dev/null; then
-          _zone="mid"
-        fi
-        ;;
-    esac
-  fi
-
-  if [ "$NOTIFY" = "1" ] && [ -n "$LAST_CHG" ]; then
+  PLUG_NEW=0        # 本轮是「刚插上电」
+  PLUG_NOTIFIED=0   # 本轮已经发过通知了（充满那条）
+  FIRST=1           # 首轮（LAST_ONCH 还是空）：只记状态，不说话
+  if [ "$NOTIFY" = "1" ] && [ -n "$LAST_ONCH" ] && [ "$MANUAL_TICK" != "1" ]; then
+    FIRST=0
     if [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$ONCH" = "1" ]; then
       push_ui "已充满"
-    elif [ "$ONCH" = "1" ] && [ "$LAST_ONCH" = "0" ] && [ "$BP" = "1" ]; then
-      push_ui "正在旁路充电"
-    elif [ "$_chg" = "1" ] && [ "$LAST_CHG" = "0" ] && [ "$BP" != "1" ] && [ "$OFF_NOTIFIED" != "1" ]; then
-      push_ui "开始充电"
-    elif [ "$_zone" != "$LAST_ZONE" ]; then
-      case "$_zone" in
-        high) push_ui "正在旁路充电" ;;
-        mid)  push_ui "阈值充电" ;;
-      esac
+      PLUG_NOTIFIED=1
+    elif [ "$ONCH" = "1" ] && [ "$LAST_ONCH" = "0" ] && [ "$_full" != "1" ]; then
+      # 刚插上电、没充满：先只记一笔，文案等本轮裁决执行完再发。
+      PLUG_NEW=1
     fi
   fi
   LAST_ONCH=$ONCH
-  LAST_CHG=$_chg
   LAST_FULL=$_full
-  LAST_ZONE=$_zone
-  [ "$_chg" = "1" ] && OFF_NOTIFIED=0
 
   # 功能关闭 / 强制充电：必须保证停充位是松开的。
   # 踩过的坑：拔电时把 smart_chg 留成「充到 80 停」，插上电后又关掉开关，
@@ -345,24 +400,33 @@ while true; do
         WANT=0
         ;;
       *)
+        # 纯阈值裁决（v1.8.2 起去掉了「用到多少才充」的下限）。
+        # 边界 2026-11-29 从「>」改成「>=」：用户报「设定值是 66，实际到 68 才停才通知」。
+        # 以前用严格大于，等于 66 那一刻判 WANT=0 不停，必须爬到 67 才满足，
+        # 再叠加轮询间隔（快档 3 秒、稳态 30 秒）实际就落到 67~68。
+        # 注意这与 2026-11-28 那句「＞停充阈值不要等于」相反，是用户 11-29 改的口径。
+        # 100% 是特例，满电必须停。
+        #
+        # 已经在旁路里（BP=1）时不跟着电量读数走：停充后电池电压回落，容量读数
+        # 常掉 2~3 格，用同一个门槛会让 WANT 在 0/1 之间来回跳，do_on/do_off 交替，
+        # 用户看到的就是「一会旁充一会充电」（现场日志：阈值 55，55↔57 反复
+        # BP ON/BP OFF，30~60 秒一个来回）。旁路中电量本就由适配器直供、
+        # 不代表真实掉电，所以留 5% 余量：掉满 5% 才当异常恢复充电。
+        # 拔电/关开关/改阈值都不受影响，它们在各自的分支里。
+        # 这不是「用到多少才充」那个配置项，是内部去抖。
         if [ "$ONCH" != "1" ]; then
           WANT=0
-        elif [ "$THRESHOLD_ON" != "$LAST_EN" ] || [ "$THRESHOLD_OFF" != "$LAST_DI" ]; then
-          # 阈值刚被改过 / 刚启动 / 刚插电：按当前电量直接裁决，不走滞回区。
-          # 否则把停止阈值调到当前电量之上后，会一直卡在死区里不动。
-          if [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null; then WANT=1; else WANT=0; fi
-        elif [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null; then
+        elif [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null || [ "$LEVEL" -ge 100 ] 2>/dev/null; then
           WANT=1
-        elif [ "$LEVEL" -le "$THRESHOLD_OFF" ] 2>/dev/null; then
-          WANT=0
+        elif [ "$BP" = "1" ] && [ "$LEVEL" -gt "$(( THRESHOLD_ON - 5 ))" ] 2>/dev/null; then
+          WANT=1
         else
-          WANT=$BP          # 滞回区：维持现状
+          WANT=0
         fi
         ;;
     esac
   fi
   LAST_EN=$THRESHOLD_ON
-  LAST_DI=$THRESHOLD_OFF
 
   # 没插电就没必要维持旁路
   if [ "$ONCH" != "1" ] && [ "$MODE" != "force_on" ]; then
@@ -373,12 +437,18 @@ while true; do
   BOOT_TICKS=$((BOOT_TICKS + 1))
 
   # ---- 执行 ----
+  # ACT 记录本轮 do_on 干成了什么（1=转旁路 3=断充兜底），供下面的通知块决定发什么。
+  # do_on 自己不再发通知：它会被 reassert 顺带调用，那里必须是静默的。
+  ACT=0
   if [ "$WANT" = "1" ] && [ "$BP" != "1" ]; then
     if [ "$BACKOFF" -gt 0 ]; then
       BACKOFF=$((BACKOFF - 1))
     elif ! do_on; then
-      BACKOFF=6
-      logi "do_on failed, backoff 6 ticks"
+      # 以前是 6：注释按 3 秒一轮算成「半分钟」，但这里 IV 实际是 CHECK_INTERVAL
+      # （默认 30s），6 轮就是 3 分钟——到阈值了却一直充着，通知也不发。
+      # 现在只压 1 轮，失败后十几秒就重试（do_on 内部本身已等 16 秒才判失败）。
+      BACKOFF=1
+      logi "do_on failed, backoff 1 tick"
     fi
   elif [ "$WANT" = "0" ] && [ "$BP" = "1" ]; then
     do_off
@@ -388,10 +458,38 @@ while true; do
       if [ "$STRIKES" -ge "$REASSERT_TICKS" ]; then
         logi "reassert: charging $STRIKES ticks (cur=$CUR level=$LEVEL) → rewrite"
         do_on >/dev/null 2>&1
+        ACT=0   # 重写驱动是维护动作，不是用户可感知事件，别发通知
         STRIKES=0
       fi
     else
       STRIKES=0
+    fi
+  fi
+
+  # ---- 通知（二）：本轮最多一条 ----
+  # 文案规则（用户定稿）：
+  #   · 插着电转成旁路（刚插电就转、充电中爬到阈值都算）→「已到阈值 X%，转旁路充电」
+  #   · 已经在旁路状态下插电 →「正在旁路充电」
+  #   · auto 但还没到阈值 →「正在阈值充电」
+  #   · 其它插电 →「正在充电」
+  #   · 兜底断充（input_suspend）：不发（它不是旁路，那条通知用户要求删掉）
+  #   · 拔电 / 手动切换 / reassert / 守护启停：一律安静
+  if [ "$NOTIFY" = "1" ] && [ "$PLUG_NOTIFIED" != "1" ] && [ "$FIRST" != "1" ] \
+     && [ "$MANUAL_TICK" != "1" ]; then
+    if [ "$ACT" = "3" ]; then
+      : # 兜底断充不是旁路，不发通知
+    elif [ "$PLUG_NEW" = "1" ] && [ "$BP" = "1" ]; then
+      # 插电那一刻就已经在旁路（电量已过阈值，本轮 do_on 直接停住）——
+      # 用户 2026-11-29「优化1」明确要求这条发「正在旁路充电」，不是「已到阈值」。
+      # 必须排在 ACT=1 之前：插电即过阈值时 ACT=1 与 PLUG_NEW=1 同时成立，
+      # 排在后面会被前一个分支抢走（这正是回归的原因）。
+      push_ui "正在旁路充电"
+    elif [ "$ACT" = "1" ] && [ "$MODE" = "auto" ]; then
+      push_ui "已到阈值 ${LEVEL}%，转旁路充电"
+    elif [ "$PLUG_NEW" = "1" ] && [ "$ENABLED" = "1" ] && [ "$MODE" = "auto" ]; then
+      push_ui "正在阈值充电"
+    elif [ "$PLUG_NEW" = "1" ]; then
+      push_ui "正在充电"
     fi
   fi
 
@@ -415,5 +513,13 @@ while true; do
     [ -n "$(tile_keep_pids)" ] || tile_keep_start
   fi
   next_interval
+  # nap 期间如果又插拔过一次，立刻再跑一轮（本轮读的状态已经过期）。
+  # 正常路径下 watch 的 kill 会直接唤醒 daemon，这个标志在开头就被清掉了；
+  # 只有"watch 杀 sleep 时 daemon 正在跑一轮"这种竞态才会落到这里。
+  if [ -f "$DATA_DIR/.wake" ]; then
+    rm -f "$DATA_DIR/.wake" 2>/dev/null
+    logi "wake flag set during tick → immediate re-run"
+    continue
+  fi
   nap "$IV"
 done

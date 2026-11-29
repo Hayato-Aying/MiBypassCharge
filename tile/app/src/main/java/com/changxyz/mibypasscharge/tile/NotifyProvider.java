@@ -1,0 +1,99 @@
+package com.changxyz.mibypasscharge.tile;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.util.Log;
+
+/**
+ * 给 root 守护进程（shell）用的触发入口，替代广播和 Service。
+ *
+ * 为什么必须换掉前两条路（都在 Redmi K70 / Android 16 / HyperOS 3 上实测过）：
+ *   1) am broadcast：AMS 会记录 `DELIVERED ... terminal +44ms terminalCount=1`，
+ *      进程也确实被冷启动起来（pidof 有值），但 onReceive 根本没执行，
+ *      dumpsys notification 里查不到任何 NotificationRecord。连发 6 次、
+ *      重启 logd 都无法提高成功率，只有过一次不可复现的偶发成功。
+ *   2) am start-service：App 不在前台时必被拒，报
+ *      `Error: app is in background uid UidRecord{... CEM ... procs:0}`。
+ *   3) content call：provider 调用要同步返回结果，AMS 为了拿到返回值
+ *      必须真正把进程拉起来并执行完 call()，不受「后台启动 Service/Activity」
+ *      那套限制。这是 shell → App 唯一稳定的一条路。
+ *
+ * 用法（root 守护进程）：
+ *   content call --uri content://com.changxyz.mibypasscharge.tile.notify \
+ *                --method notify --arg "已到阈值 65%，转旁路充电"
+ *   content call --uri content://com.changxyz.mibypasscharge.tile.notify --method cancel
+ *
+ * 返回的 Bundle 里带 ok=true/false，守护进程可以据此判断要不要回落 shell 通道。
+ */
+public class NotifyProvider extends ContentProvider {
+
+    public static final String AUTHORITY = "com.changxyz.mibypasscharge.tile.notify";
+
+    private static final String TAG = "BypassNotify";
+
+    @Override
+    public boolean onCreate() {
+        return true;
+    }
+
+    @Override
+    public Cursor query(Uri uri, String[] projection, String selection,
+                        String[] selectionArgs, String sortOrder) {
+        return null;
+    }
+
+    @Override
+    public String getType(Uri uri) {
+        return null;
+    }
+
+    @Override
+    public Uri insert(Uri uri, ContentValues values) {
+        return null;
+    }
+
+    @Override
+    public int delete(Uri uri, String selection, String[] selectionArgs) {
+        return 0;
+    }
+
+    @Override
+    public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
+        return 0;
+    }
+
+    @Override
+    public Bundle call(String method, String arg, Bundle extras) {
+        Bundle out = new Bundle();
+        Context ctx = getContext();
+        if (ctx == null) {
+            out.putBoolean("ok", false);
+            out.putString("err", "no context");
+            return out;
+        }
+        try {
+            Intent i = new Intent();
+            if ("cancel".equals(method)) {
+                i.putExtra(NotifyReceiver.EXTRA_CANCEL, true);
+            } else {
+                // 默认按 notify 处理，method 名字不强制；文案优先取 --arg
+                String text = arg;
+                if (text == null && extras != null) text = extras.getString("text");
+                i.putExtra(NotifyReceiver.EXTRA_TEXT, text);
+            }
+            NotifyReceiver.handle(ctx, i);
+            out.putBoolean("ok", true);
+        } catch (Throwable t) {
+            // 通知发不出去绝不能把 provider 进程带崩，调用方据 ok=false 回落壳通道
+            Log.w(TAG, "provider call failed: " + t);
+            out.putBoolean("ok", false);
+            out.putString("err", String.valueOf(t));
+        }
+        return out;
+    }
+}

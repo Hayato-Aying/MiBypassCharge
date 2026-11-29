@@ -26,8 +26,8 @@ if os.path.exists(_idx):
 README = """MiBypassCharge — 旁路供电
 版本: %s
 
-插电后充到设定电量就停充，手机改由适配器直供（电池 0W），
-掉到恢复点再继续充。停充走小米官方 smart_chg 位，
+插电后充到设定电量就停充，手机改由适配器直供（电池 0W）。
+停充走小米官方 smart_chg 位，
 与安全中心「导航断充保护」同款，驱动自保持，拔插不丢。
 
 KernelSU 模块，root 脚本 + WebUI。另带一个可选的控制中心磁贴 App

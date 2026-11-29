@@ -30,6 +30,43 @@ BP=$(read_bp)
 ONCH=0
 on_charger && ONCH=1
 
+# 叫醒守护：杀掉 nap 里的 sleep 子进程，wait 立刻返回，下一轮就按新配置执行。
+# 两个坑：
+#   ① 不能用 kill -USR1 —— mksh 在 wait 子进程时用 sigsuspend，SIGUSR1 会被屏蔽
+#      （实测 daemon 收不到，配置改了却要等满一整个轮询周期才生效）；
+#   ② 不能用 pgrep -P 列子进程 —— toybox 的 pgrep -P 有时列不全，列不到就白叫，
+#      必须直接读 /proc/<pid>/task/<pid>/children。
+# 以前只有 flip 会叫醒守护，reconcile 只发了一个会被屏蔽的 USR1，于是
+# WebUI 里 set MODE/THRESHOLD_ON 之后 daemon 没醒、下一轮 save_conf 用内存里的
+# 旧值把刚写进 config.conf 的新值整个覆盖回去（用户看到「设置了没生效」）。
+wake_daemon() {
+  _dp=$(cat "$DATA_DIR/daemon.pid" 2>/dev/null)
+  case "$_dp" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ -r "/proc/$_dp/cmdline" ] || return 0
+  case "$(tr '\0' ' ' < "/proc/$_dp/cmdline" 2>/dev/null)" in
+    *bg-daemon.sh*) ;;
+    *) return 0 ;;
+  esac
+  # 优先用 daemon 自己维护的 .sleep_pid（格式 "<daemon_pid> <sleep_pid>"，
+  # nap() 每次 sleep 前后都会更新，专供 bg-watch 唤醒用）。
+  # 不能只靠 /proc/<pid>/task/<pid>/children —— 本机这个文件根本不存在，
+  # 实测读出来是空的，于是「叫醒」静默失败、daemon 只能睡满 30 秒轮询，
+  # 表现就是用户说的「点了要等一会儿才关掉」（实测 flip 返回到 smart_chg 归 0 隔了 78 秒）。
+  # 后半段是 0 表示 daemon 当前不在 nap（正在跑一轮），这时不需要杀。
+  read -r _spid _ssleep < "$DATA_DIR/.sleep_pid" 2>/dev/null
+  if [ "$_spid" = "$_dp" ] && [ -n "$_ssleep" ] && [ "$_ssleep" != "0" ]; then
+    kill "$_ssleep" 2>/dev/null
+    return 0
+  fi
+  # 兜底：拿不到 .sleep_pid 时再试 children（有的内核版本有）
+  for _dc in $(cat "/proc/$_dp/task/$_dp/children" 2>/dev/null); do
+    kill "$_dc" 2>/dev/null
+  done
+  return 0
+}
+
 # 改完配置后按新配置校正一次停充位，不等守护醒来。
 # 原因：mksh 在 wait 子进程时用 sigsuspend，SIGUSR1 会被屏蔽，光靠信号不可靠。
 reconcile() {
@@ -44,15 +81,20 @@ reconcile() {
   elif [ "$ONCH" = "1" ]; then
     # 按"当前电量 vs 阈值"直接裁决，不走滞回区：
     # 把阈值调到当前电量之上，就是想继续充，得把停充位松开。
-    if [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null; then
+    # 边界与守护一致：> 阈值才停（等于不停），100% 是满电特例必须停。
+    # 边界与守护保持同一口径（2026-11-29 起是 >=，不是 >）：
+    # 用户报「设定 66 却充到 68 才停」，根因就是这里和 daemon 都用严格大于，
+    # 等于 66 那一刻判"还没到"，必须爬到 67 才满足，再叠加轮询就落到 68。
+    if [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null || [ "$LEVEL" -ge 100 ] 2>/dev/null; then
       smart_set "$THRESHOLD_ON"; write_bp 1; BP=1
     elif [ "$_bp" = "1" ]; then
       bypass_off_now
     fi
   fi
-  # 顺手叫一下守护（能醒更好，醒不了上面已经校正过了）
-  _dpid=$(cat "$DATA_DIR/daemon.pid" 2>/dev/null)
-  [ -n "$_dpid" ] && kill -USR1 "$_dpid" 2>/dev/null
+  # 叫醒守护，让它立刻 load_conf 拿到新值。不叫醒的话它下一轮 save_conf 会用
+  # 内存里的旧值把刚写进 config.conf 的新值整个覆盖回去 ——
+  # 实测 `set MODE auto` 明明返回 OK，config.conf 里的 MODE 却还是 force_off。
+  wake_daemon
 }
 
 # ---- 进程管理：关总开关时彻底停掉，零常驻、零唤醒 ----
@@ -92,6 +134,8 @@ stop_all() {
   # 兜底强杀（supervise 可能在 sleep 3 里，TERM 后仍会再拉一次）
   for p in $(supervise_pids); do kill -9 "$p" 2>/dev/null; done
   for p in $(daemon_pids); do kill -9 "$p" 2>/dev/null; done
+  # 关功能/卸载时把熄屏保活那把锁放掉，否则它一直压着，整机不进 suspend
+  echo mibypass_daemon > /sys/power/wake_unlock 2>/dev/null
   rm -f "$DATA_DIR/daemon.pid" "$DATA_DIR/supervisor.pid" 2>/dev/null
 }
 
@@ -186,7 +230,7 @@ case "$cmd" in
           echo "OK"
         fi
         ;;
-      MODE|THRESHOLD_ON|THRESHOLD_OFF)
+      MODE|THRESHOLD_ON)
         [ "$k" = "MODE" ] && set_key MANUAL_FROM ""
         set_key "$k" "$v"; load_conf; reconcile
         write_tile_state
@@ -228,7 +272,7 @@ case "$cmd" in
     done
     logi "ctl on level=$lvl stopped=$ok cur=$CUR"
     write_tile_state
-    push_ui "已开启旁路 · 电量 ${LEVEL}%"
+    # 手动切换一律不通知（用户要求）：只回显给调用方，不弹通知栏
     if [ "$ok" = "1" ]; then echo "OK"; else echo "OK|已下发，等待电池停充（当前 ${CUR}µA）"; fi
     exit 0
     ;;
@@ -243,7 +287,7 @@ case "$cmd" in
     reconcile
     batt_info
     write_tile_state
-    push_ui "已恢复自动模式 · 电量 ${LEVEL}%"
+    # 手动切换一律不通知
     echo "OK"
     ;;
 
@@ -305,7 +349,9 @@ case "$cmd" in
         # 取消手动旁路，按原策略交接（界面上的「恢复正常充电」走这条）：
         #   · 手动旁路是从「按阈值自动」插进来的，且还没到阈值 → 还回 auto，继续按阈值自动
         #   · 已经到/超过阈值，或本来就是手动开的 → force_off 真·正常充电
-        if [ "$MANUAL_FROM" = "auto" ] && [ "$LEVEL" -lt "$THRESHOLD_ON" ] 2>/dev/null; then
+        # 「还没到阈值」在 >= 口径下是严格小于（原来写 -le，等于阈值那一刻会被
+        # 判成"还没到"而退回 auto，于是刚好停在阈值上时又继续充，同样是 66→68 的来源）。
+        if [ "$MANUAL_FROM" = "auto" ] && [ "$LEVEL" -lt "$THRESHOLD_ON" ] 2>/dev/null && [ "$LEVEL" -lt 100 ] 2>/dev/null; then
           _tm=auto
         else
           _tm=force_off
@@ -316,7 +362,9 @@ case "$cmd" in
           force_on)
             # 到阈值了还手动旁路 → 取消就是恢复正常充电；
             # 没到阈值且原本在按阈值自动 → 退回 auto，继续按阈值自动。
-            if [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null; then
+            # 边界与守护一致（> 阈值才算「到了」）。
+            # 同上：>= 才算「已经到了」（与 daemon 裁决、reconcile 一致）
+            if [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null || [ "$LEVEL" -ge 100 ] 2>/dev/null; then
               _tm=force_off
             elif [ "$MANUAL_FROM" = "auto" ]; then
               _tm=auto
@@ -337,37 +385,33 @@ case "$cmd" in
     set_key MODE "$_tm"
     load_conf
     batt_info
-    # 当场执行，不等守护下一轮巡检（下一轮可能是 60 秒后）。
-    # 注意两边的耗时不对称：开（smart_set + verify）是毫秒级；
-    # 关（smart_clear）必须先写 0x2、等 CLEAR_GAP（默认 3 秒）才写 0，
-    # 抢不到 flock 时两次写各还要重试 6×0.2 秒 —— 关一路 ≥3 秒、最坏约 5.4 秒。
-    # 所以磁贴侧那次 waitFor 的超时必须留到 6 秒以上，否则会出现
-    # "其实已经关了，磁贴却报 su 超时"。
+    # 这里刻意**不**做物理操作，只落"意图"，停充/恢复交给守护下一轮做。
+    #
+    # 以前这里是同步执行 bypass_on_now / bypass_off_now，磁贴点一下要等：
+    #   · 开：smart_set 写节点 + verify，毫秒级，还好；
+    #   · 关：smart_clear 必须先写 0x2、等 CLEAR_GAP（默认 3 秒）再写 0，
+    #     抢不到 flock 时两次写各还要重试 6×0.2 秒 —— 关一路 ≥3 秒、最坏约 5.4 秒。
+    # 这就是用户 2026-11-29 报的 bug1「磁贴关闭旁充反应慢，过一会确实可以关闭」。
+    #
+    # 现在立刻返回，物理操作由守护在后台做：调用方（磁贴/WebUI）本来就先做乐观
+    # 更新给反馈，真正该省的就是「别让用户干等那 3 秒」。
+    # 守护必须被叫醒，否则要等满轮询周期（稳态 30 秒）——wake_daemon 见文件开头。
+    # 开和关的代价不对称，所以处理方式也不同：
+    #   · 开 = smart_set 写一个节点 + verify，毫秒级 —— 同步做，物理立刻生效；
+    #   · 关 = smart_clear 要先写 0x2、等 CLEAR_GAP（默认 3 秒）再写 0，抢不到 flock
+    #     时两次写各重试 6×0.2 秒，最坏 5.4 秒 —— 绝不能同步，否则磁贴就卡在这儿。
+    # 用户 2026-11-29 报的 bug1「磁贴关闭旁充反应慢，过一会确实可以关闭」就是后者。
     if [ "$_tm" = "force_on" ]; then
       if on_charger; then
         bypass_on_now
         logi "flip on level=$LEVEL cur=$CUR"
       fi
     else
-      bypass_off_now
-      logi "flip off -> MODE=$_tm"
+      logi "flip off -> MODE=$_tm（smart_clear 交给守护，磁贴不等）"
     fi
     batt_info
     write_tile_state
-    # 叫醒守护：杀掉 nap 里的 sleep 子进程，wait 立刻返回，下一轮就按新 MODE 执行
-    _p=$(cat "$DATA_DIR/daemon.pid" 2>/dev/null)
-    case "$_p" in
-      ''|*[!0-9]*) : ;;
-      *)
-        if [ -r "/proc/$_p/cmdline" ]; then
-          case "$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null)" in
-            *bg-daemon.sh*)
-              for _c in $(pgrep -P "$_p" 2>/dev/null); do kill "$_c" 2>/dev/null; done
-              ;;
-          esac
-        fi
-        ;;
-    esac
+    wake_daemon
     if [ "$_tm" = "force_on" ] && ! on_charger; then
       echo "OK|MODE=$MODE|未插电，插上后自动旁路"
     else

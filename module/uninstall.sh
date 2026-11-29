@@ -17,6 +17,10 @@ pkill -f "bg-daemon.sh" 2>/dev/null
 pkill -f "bg-tile-keep.sh" 2>/dev/null
 sleep 2
 
+# 熄屏保活那把锁必须显式放：kill -9 过的进程不会自己释放内核 abstract wakelock，
+# 留着它整机就不再进 suspend（会一直耗电）
+echo mibypass_daemon > /sys/power/wake_unlock 2>/dev/null
+
 QB=/sys/class/qcom-battery
 
 # 1) 官方停充位（两步复位）

@@ -81,25 +81,11 @@
   </section>
 
   <section class="card">
-    <div class="row">
-      <div class="rowtext">
-        <div class="k">用到多少才充</div>
-        <div class="d">掉到该电量恢复（至少比停止值低 5%）</div>
-      </div>
-      <div class="stepper">
-        <button class="step" id="lowMinus" type="button">−</button>
-        <b class="thwrap"><input id="lowNum" class="thnum" type="number" min="5" max="95" step="5" value="75" inputmode="numeric"><i>%</i></b>
-        <button class="step" id="lowPlus" type="button">+</button>
-      </div>
-    </div>
-  </section>
-
-  <section class="card">
     <div class="btns">
       <button class="btn primary" id="btnToggle">立即旁充</button>
       <button class="btn ghost" id="btnAuto">按阈值自动</button>
     </div>
-    <p class="hint" id="btnHint"><b>总开关</b>关掉＝全部正常充电。开启后：<br>· <b>按阈值自动</b>：到停止值停、到下限再充；再点＝关闭。<br>· <b>立即旁充</b>：没到停止值时点它＝当场停充；再点「恢复」＝退回按阈值自动。<br>· 已到停止值时点「恢复正常」＝两个都关，一直正常充。</p>
+    <p class="hint" id="btnHint"><b>总开关</b>关掉＝全部正常充电。开启后：<br>· <b>按阈值自动</b>：到停止值停充并转旁路；再点＝关闭。<br>· <b>立即旁充</b>：没到停止值时点它＝当场停充；再点「恢复」＝退回按阈值自动。<br>· 已到停止值时点「恢复正常」＝两个都关，一直正常充。</p>
   </section>
 
   <section class="card info">
@@ -238,7 +224,7 @@ window.__BG_VER__ = "1.8.2";
 
   /* ---------------- 渲染 ---------------- */
   /* 输入框只在没人正在编辑时回写值。
-     刷新定时器每 3 秒跑一次 render/loadConf，原来不管焦点直接写 lowNum.value，
+     刷新定时器每 3 秒跑一次 render/loadConf，原来不管焦点直接写输入框的值，
      用户手动打到一半（还没按回车/松手）就被配置旧值冲掉，表现就是「手动输入失败，
      只有 ± 按钮能用」。 */
   function setVal(id, val) {
@@ -352,9 +338,6 @@ window.__BG_VER__ = "1.8.2";
       btnAuto.disabled = !en;
     }
 
-    var lowBoxR = $('lowNum');
-    if (lowBoxR && pendingConf.THRESHOLD_OFF === undefined) setVal('lowNum', num(vconf.THRESHOLD_OFF, 75));
-    if (lowBoxR) { lowBoxR.disabled = !en; $('lowMinus').disabled = !en; $('lowPlus').disabled = !en; }
     $('thNum').disabled = !en;
     $('thMinus').disabled = !en;
     $('thPlus').disabled = !en;
@@ -675,19 +658,11 @@ window.__BG_VER__ = "1.8.2";
     function applyThreshold(v) {
       v = Math.max(40, Math.min(100, parseInt(v, 10) || 80));
       numBox.value = v;               /* 立即跟手 */
-      var lowEl = $('lowNum');
-      var curLow = parseInt((pendingConf.THRESHOLD_OFF || conf.THRESHOLD_OFF || (lowEl && lowEl.value)), 10) || (v - 5);
-      var off = Math.min(curLow, v - 5);
-      if (off < 5) off = 5;
-      if (lowEl) lowEl.value = off;
       pendingConf.THRESHOLD_ON = String(v);
-      pendingConf.THRESHOLD_OFF = String(off);
       nextFrame(function () {
         sh(CTL + ' set THRESHOLD_ON ' + v)
-          .then(function () { return sh(CTL + ' set THRESHOLD_OFF ' + off); })
           .then(function () {
             delete pendingConf.THRESHOLD_ON;
-            delete pendingConf.THRESHOLD_OFF;
             /* 阈值调整不弹 toast：数字框本身已经变了，重复提示反而打断操作 */
             return loadConf();
           });
@@ -704,36 +679,6 @@ window.__BG_VER__ = "1.8.2";
     numBox.addEventListener('change', function () { applyThreshold(this.value); });
     numBox.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') { this.blur(); applyThreshold(this.value); }
-    });
-
-    /* 用到多少才充：独立可调，须比停止阈值低 5% 以上 */
-    var lowBox = $('lowNum');
-    function applyLow(v) {
-      var on = parseInt((pendingConf.THRESHOLD_ON || conf.THRESHOLD_ON || numBox.value), 10) || 80;
-      var mine = on - 5;
-      if (mine < 5) mine = 5;
-      v = Math.max(5, Math.min(mine, parseInt(v, 10) || mine));
-      if (v < 5) v = 5;
-      lowBox.value = v;
-      pendingConf.THRESHOLD_OFF = String(v);
-      nextFrame(function () {
-        sh(CTL + ' set THRESHOLD_OFF ' + v).then(function (r) {
-          var t = (r || '').trim();
-          if (/^ERR/.test(t)) {
-            delete pendingConf.THRESHOLD_OFF;
-            toast(t.slice(4) || '设置失败', true);
-            return loadConf();
-          }
-          delete pendingConf.THRESHOLD_OFF;
-          return loadConf();
-        });
-      });
-    }
-    $('lowMinus').addEventListener('click', function () { applyLow((parseInt(lowBox.value, 10) || 75) - 5); });
-    $('lowPlus').addEventListener('click', function () { applyLow((parseInt(lowBox.value, 10) || 75) + 5); });
-    lowBox.addEventListener('change', function () { applyLow(this.value); });
-    lowBox.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { this.blur(); applyLow(this.value); }
     });
   }
 

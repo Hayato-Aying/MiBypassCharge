@@ -101,7 +101,7 @@ done
 ok "脚本语法全部通过"
 [ "$(dcount)" -eq 1 ] && ok "daemon=1" || bad "daemon 数量=$(dcount)"
 [ "$(scount)" -eq 1 ] && ok "supervise=1" || bad "supervise 数量=$(scount)"
-[ "$(wcount)" -eq 2 ] && ok "watch=2（1 主 + 1 管道子）" || bad "watch 数量=$(wcount)"
+[ "$(wcount)" -eq 1 ] && ok "watch=1" || bad "watch 数量=$(wcount)"
 
 # ============ 1. 守护自愈 ============
 echo "[1] kill daemon → supervise 自动重启"
@@ -182,8 +182,7 @@ if plugged; then
   sh $CTL set THRESHOLD_ON 40 >/dev/null 2>&1
   wait_stop && ok "40 停充" || bad "40 未停"
   sh $CTL set THRESHOLD_ON 85 >/dev/null 2>&1
-  sh $CTL set THRESHOLD_OFF 80 >/dev/null 2>&1
-  wait_stop && ok "回 85/80" || bad "回 85/80 失败"
+  wait_stop && ok "回 85" || bad "回 85 失败"
 else
   echo "[4~6] 阈值裁决"
   skp "阈值裁决（未插电：恢复充电 / 停充 / 边界 100 / 40 共 5 项）"
@@ -269,7 +268,7 @@ sh $CTL boot >/dev/null 2>&1
 sleep 3
 echo "  最终: cap=$(cap)% cur=$(cur) smart=$(smart) bp=$(bp)"
 echo "  进程: d=$(dcount) s=$(scount) w=$(wcount)"
-echo "  配置: $(grep -E 'ENABLED|MODE|THRESHOLD_ON|THRESHOLD_OFF|WATCH|CHECK_INTERVAL' $D/config.conf | tr '\n' ' ')"
+echo "  配置: $(grep -E 'ENABLED|MODE|THRESHOLD_ON|WATCH|CHECK_INTERVAL' $D/config.conf | tr '\n' ' ')"
 echo
 echo "======== 结果: $pass PASS / $fail FAIL / $skip SKIP ========"
 echo "结束: $(date '+%F %T')"

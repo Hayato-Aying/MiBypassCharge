@@ -55,7 +55,6 @@ INPUT_SUSPEND=$QB/input_suspend
 DEFAULT_CONF='ENABLED=1
 MODE=auto
 THRESHOLD_ON=80
-THRESHOLD_OFF=75
 POLL=3
 CHECK_INTERVAL=30
 WATCH=1
@@ -76,7 +75,6 @@ load_conf() {
   # 没插电时巡检是 2×CHECK_INTERVAL，最多能拖 60 秒才停充 —— 不值。
   WATCH=1
   [ -z "$THRESHOLD_ON" ] && THRESHOLD_ON=80
-  [ -z "$THRESHOLD_OFF" ] && THRESHOLD_OFF=75
   [ -z "$MODE" ] && MODE=auto
   [ -z "$ENABLED" ] && ENABLED=1
   [ -z "$NOTIFY" ] && NOTIFY=0
@@ -100,7 +98,6 @@ save_conf() {
     echo "ENABLED=$ENABLED"
     echo "MODE=$MODE"
     echo "THRESHOLD_ON=$THRESHOLD_ON"
-    echo "THRESHOLD_OFF=$THRESHOLD_OFF"
     echo "POLL=$POLL"
     echo "CHECK_INTERVAL=$CHECK_INTERVAL"
     echo "WATCH=$WATCH"
@@ -113,11 +110,17 @@ save_conf() {
 }
 
 set_key() {
-  k=$1; v=$2
-  if grep -q "^$k=" "$CONF" 2>/dev/null; then
-    sed -i "s|^$k=.*|$k=$v|" "$CONF"
+  # 内部变量必须用专属名字，不能叫 k/v：sh 的函数没有 local，会污染调用者的全局变量。
+  # 踩过的坑（v1.8.4）：bg-ctl.sh 的 `set MODE xxx` 先调 `set_key MANUAL_FROM ""`，
+  # 那次调用把全局 k/v 改写成 "MANUAL_FROM" 和 ""，紧接着的 `set_key "$k" "$v"`
+  # 于是又写了一遍 MANUAL_FROM= —— MODE 根本没被写过。
+  # 表现就是 `bg-ctl.sh set MODE auto` 明明返回 OK、config.conf 里的 MODE 却一直
+  # 停在上一个值，WebUI/磁贴改模式静默失效（而 set THRESHOLD_ON 正常，因为它不走那条分支）。
+  _sk=$1; _sv=$2
+  if grep -q "^$_sk=" "$CONF" 2>/dev/null; then
+    sed -i "s|^$_sk=.*|$_sk=$_sv|" "$CONF"
   else
-    echo "$k=$v" >> "$CONF"
+    echo "$_sk=$_sv" >> "$CONF"
   fi
 }
 
@@ -198,11 +201,25 @@ batt_info() {
   calc_power
 }
 
-# 停充判定：电池电流接近 0
+# 停充判定：电池已不在进电
+# current_now 的符号语义（本机实测）：负 = 电池在进电，正 = 电池在放电/由适配器直供。
+# 以前只看绝对值 <120mA，而停住之后电流常落在 +23000 ~ +385000 这一段
+# （实测日志：cur=23000 停住；cur=385000 也是停住，只是驱动还在慢慢收敛）。
+# 于是明明停了却判成「没生效」→ do_on 失败 → backoff 6 轮 ≈ 半分钟没反应。
+# 现在：正值一律算已停（真在充电必然是负值），负值只放过涓流级。
 is_stopped() {
-  _c=${CUR#-}
-  case "$_c" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$_c" -lt 120000 ]
+  case "$CUR" in
+    -*) _c=${CUR#-}
+        case "$_c" in ''|*[!0-9]*) return 1 ;; esac
+        # 门槛必须与下面的 is_charging 对齐（300mA）：两者之间原来是空档。
+        # 电量刚到阈值那一段是涓流，实测 cur 常落在 -120000 ~ -300000，
+        # 以前判成「没停住」→ do_on 失败 → backoff 半分钟（IV 30s×6），
+        # 用户看到的就是「到阈值了还一会充一会停，通知也半天不来」。
+        [ "$_c" -lt 300000 ] ;;
+    '')  return 1 ;;
+    *[!0-9]*) return 1 ;;
+    *)   return 0 ;;
+  esac
 }
 
 # 充电判定：明显在充电
@@ -407,9 +424,87 @@ write_tile_state() {
   return 0
 }
 
+# 通知改由磁贴 App 自己发：这样通知归 App，带 App 图标，点一下还能直接开面板。
+# 为什么不用 shell 的 `cmd notification post`：那条路发出来的通知归 com.android.shell，
+# 小图标只能是系统那套灰图，而且部分 ROM（实测 Android 16 / HyperOS 3）上会被静默丢弃。
+# App 没装时退回原来那条，行为与旧版一致。
+NOTIFY_PKG=com.changxyz.mibypasscharge.tile
+
+# HyperOS 的 freezer 把 App 冻住时，广播送不进去会被直接丢掉，
+# 所以发通知前顺手解一下冻：cgroup v2 的 freezer 位写 0。
+# 冻结位在 /sys/fs/cgroup/apps/uid_<uid>/pid_<pid> 下，老内核只有一层 uid_<uid>，两处都试。
+notify_thaw() {
+  for p in $(pidof "$NOTIFY_PKG" 2>/dev/null); do
+    [ -d "/proc/$p" ] || continue
+    _hit=0
+    for f in /sys/fs/cgroup/apps/uid_*/pid_"$p"/cgroup.freeze \
+             /sys/fs/cgroup/uid_*/pid_"$p"/cgroup.freeze; do
+      [ -f "$f" ] || continue
+      _hit=1
+      [ "$(cat "$f" 2>/dev/null)" = "1" ] && echo 0 > "$f" 2>/dev/null
+    done
+    # 没有 cgroup 冻结位的机器用 am 兜底（Android 14+ 才有这条命令）
+    [ "$_hit" = "1" ] || am unfreeze "$p" >/dev/null 2>&1
+  done
+}
+
+notify_via_app() {
+  # shell → App 唯一可靠的一条路是 ContentProvider（App 里对应 NotifyProvider）：
+  #   content call --uri content://<pkg>.notify --method notify --arg "<文案>"
+  # 因为 provider 调用必须同步返回 Bundle，AMS 为了拿到返回值只能真正把进程拉起来、
+  # 把 call() 执行完，完全不受「后台启动 Service/Activity」那套限制。
+  #
+  # 另外两条路都在 Redmi K70 / Android 16 / HyperOS 3 上实测废掉：
+  #   ① am broadcast：AMS 记 `DELIVERED ... terminal +44ms`、进程也确实被冷启动，
+  #      但 onReceive 不执行，dumpsys notification 里查不到任何 NotificationRecord；
+  #      连发 6 次、重启 logd 都救不回来，只出现过 1 次不可复现的偶发成功。
+  #   ② am start-service：App 不在前台时必拒（Error: app is in background uid ... CEM ... procs:0）。
+  #
+  # 成败如实返回给 notify()：输出里带 ok=true 才算发成功，否则回落 shell 通道。
+  # 实测连 am force-stop 之后都能一次成功（冷启动 + post 通知 + 返回 ok=true）。
+  case "$(content call --uri "content://$NOTIFY_PKG.notify" --method notify \
+            --arg "$1" 2>&1)" in
+    *ok=true*) return 0 ;;
+  esac
+  return 1
+}
+
+# shell 通道：不依赖 App 进程，任何时候都发得出去。
+# 两个坑：① root（uid 0）直接 cmd notification post 会被 HyperOS 静默丢弃，要降到 shell(2000)；
+#        ② 这条通知归 com.android.shell，图标是系统灰图，而且当前 ROM 的 cmd notification
+#           没有 cancel 子命令，撤不干净 —— 只当兜底，能用 App 通道就不走它。
+SHELL_NTF_KEY='0|com.android.shell|2020|mibypasscharge|2000'
+
+notify_shell() {
+  # post 之前必须先 unsnooze 自己这个 key，否则会「静默一整天」：
+  # 本机 cmd notification 没有 cancel 子命令，hide_ui() 只能拿 snooze 当"撤回"用，
+  # 而 snooze 是按 key 屏蔽*未来*通知，不是只藏那一条。shell 通道所有消息共用同一个
+  # tag，key 因此是固定的 —— 只要拔过一次电（触发 hide_ui），之后 24 小时里 shell
+  # 通道发的每一条都会被系统吞掉。App 不在进程里时正好全走这条路，用户看到的就是
+  # 「熄屏到阈值还是没通知」。
+  if [ "$(id -u)" = "0" ]; then
+    su 2000 -c "cmd notification unsnooze '$SHELL_NTF_KEY' >/dev/null 2>&1; cmd notification post -S bigtext -t MiBypassCharge mibypasscharge '$1'" >/dev/null 2>&1
+  else
+    cmd notification unsnooze "$SHELL_NTF_KEY" >/dev/null 2>&1
+    cmd notification post -S bigtext -t MiBypassCharge mibypasscharge "$1" >/dev/null 2>&1
+  fi
+}
+
+# App 装没装看包目录，别看 TILE_DIR —— 那个是守护写状态副本的地方，
+# 副本要等第一次写成功才存在，拿它当「App 已安装」会误判成没装。
+tile_installed() {
+  [ -d "/data/data/$NOTIFY_PKG" ] || [ -d "/storage/emulated/0/Android/data/$NOTIFY_PKG" ]
+}
+
 notify() {
   [ "$NOTIFY" = "1" ] || return 0
-  cmd notification post -S bigtext -t "MiBypassCharge" mibypasscharge "$1" >/dev/null 2>&1
+  # App 装了就直接走 provider：content call 会冷启动进程，不要求进程已经活着，
+  # 所以这里不需要先看 pidof。发不成功（没装 / 旧版 App 没有 provider / 被拒）
+  # 一律落 shell 通道兜底 —— 通知发不出去比"图标丑一点"严重得多。
+  if tile_installed && notify_via_app "$1"; then
+    return 0
+  fi
+  notify_shell "$1"
 }
 
 # 没有壳 App 了，这里只做"纯文本通知"，NOTIFY=1 时才发
@@ -419,7 +514,42 @@ push_ui() {
 }
 
 hide_ui() {
+  # App 那条和旧版 shell 那条都收掉，升级过来的残留也一并清掉。
+  # 撤通知同样走 provider（content call --method cancel）：它和 notify 一条路，
+  # 进程不在也能冷启动，实测一次就撤干净（撤后 dumpsys 里该包通知数归 0）。
+  if tile_installed; then
+    content call --uri "content://$NOTIFY_PKG.notify" --method cancel >/dev/null 2>&1
+  fi
   cmd notification cancel mibypasscharge >/dev/null 2>&1
+  # shell 通道那条在本机撤不掉（cmd notification 没有 cancel 子命令），只能按 key 放进
+  # snooze 让状态栏立刻消失。注意 snooze 屏蔽的是"这个 key 的未来通知"，所以 notify_shell()
+  # 每次 post 前都会把它 unsnooze 回来，否则拔一次电就会静默一整天。
+  # key 里的 | 必须再套一层引号 —— su -c 后面这串还要过一遍 sh，不然会被当成管道拆掉。
+  su 2000 -c "cmd notification snooze --for 86400000 '$SHELL_NTF_KEY'" \
+    >/dev/null 2>&1
+}
+
+# ---------------- 熄屏保活 ----------------
+# 熄屏后内核会进 suspend，root shell 里的 sleep 跟着停表 —— 守护就"不走了"：
+# 到阈值不停充、也不发通知（用户 2026 报的「熄屏时充到设定值也不通知、不会自动停」）。
+# 这台机的内核 abstract wakelock 可用（/sys/power/wake_lock 可写，写名字即持锁），
+# 所以插电期间持一把锁让 CPU 不进 suspend；拔电立刻释放，不影响平时待机。
+WAKE_NAME=mibypass_daemon
+WAKE_ON=0
+
+wakelock_on() {
+  [ "$WAKE_ON" = "1" ] && return 0
+  [ -w /sys/power/wake_lock ] || return 1
+  echo "$WAKE_NAME" > /sys/power/wake_lock 2>/dev/null || return 1
+  WAKE_ON=1
+  return 0
+}
+
+wakelock_off() {
+  [ "$WAKE_ON" = "1" ] || return 0
+  echo "$WAKE_NAME" > /sys/power/wake_unlock 2>/dev/null
+  WAKE_ON=0
+  return 0
 }
 
 # 磁贴保活：HyperOS 的 freezer 会冻住没有前台也没有常驻服务的 App。

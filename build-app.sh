@@ -60,6 +60,27 @@ java -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 24 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
 
 cp "$OUT/base.apk" "$OUT/unsigned.apk"
+
+# aapt2 在 Windows 上拼 assets 条目名用的是反斜杠（assets\webroot\index.html），
+# 而 AssetManager 只认正斜杠 —— 不修的话 App 打开是「找不到页面」，不是模块 WebUI。
+# 只改名、不动内容与压缩方式（resources.arsc 必须保持不压缩，否则 targetSdk 30+ 装不上）。
+python - "$OUT/unsigned.apk" <<'PY'
+import sys, zipfile, os
+p = sys.argv[1]
+tmp = p + ".fix"
+with zipfile.ZipFile(p) as zi, zipfile.ZipFile(tmp, "w") as zo:
+    for i in zi.infolist():
+        name = i.filename.replace("\\", "/")
+        if name == i.filename:
+            zo.writestr(i, zi.read(i.filename))
+            continue
+        ni = zipfile.ZipInfo(name, i.date_time)
+        ni.compress_type = i.compress_type
+        ni.external_attr = i.external_attr
+        zo.writestr(ni, zi.read(i.filename))
+os.replace(tmp, p)
+PY
+
 (cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
 zipalign -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 

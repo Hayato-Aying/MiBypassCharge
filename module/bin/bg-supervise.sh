@@ -28,6 +28,10 @@ fi
 echo $$ > "$DATA_DIR/supervisor.pid"
 
 while true; do
+  # daemon 可能是被 kill -9 干掉的：on_exit 没机会跑，内核里那把 mibypass_daemon 锁就没人放，
+  # 整机从此进不了 suspend（比通知失效严重得多）。每次拉起前先无条件放一次，
+  # daemon 自己活着会在下一轮重新拿。锁名和 bg-lib.sh 的 WAKE_NAME 保持一致。
+  echo mibypass_daemon > /sys/power/wake_unlock 2>/dev/null
   MODDIR="$MODDIR" sh "$MODDIR/bin/bg-daemon.sh" >/dev/null 2>&1
   sleep 3
 done

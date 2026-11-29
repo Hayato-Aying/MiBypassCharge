@@ -35,6 +35,8 @@ sleep 1
 
 # 开机清掉上次遗留的锁（pid 会被复用，留着只会误导）
 rm -rf "$DATA/.watch.lock" 2>/dev/null
+# 上次关机/重启若没走到 on_exit，内核里的熄屏保活锁会一直挂着，整机就不进 suspend 了
+echo mibypass_daemon > /sys/power/wake_unlock 2>/dev/null
 
 # 统一交给 bg-ctl boot：ENABLED=0 时它只恢复充电、不启动任何进程（彻底省电），
 # ENABLED=1 时才拉起 supervise + daemon + watch。判断逻辑只在一处，避免两处不一致。

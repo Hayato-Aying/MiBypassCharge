@@ -204,10 +204,16 @@ public class BypassTile extends TileService {
                             /* 不再自弹 toast：HyperOS 控制中心点磁贴时自己会弹
                                「旁路充电已开启 / 已关闭」，我们再弹一条就是两条，
                                叠加起来看像「旁路充电开启已开启」。细节交给副标题。 */
-                            // 守护被戳醒后还会按新 MODE 再写一轮，稍后以文件为准校正
+                            /* 守护被戳醒后还会按新 MODE 再写一轮，稍后以文件为准校正。
+                               两次：flip 现在立刻返回（不再同步等 smart_clear 的 3 秒），
+                               所以 1.5 秒那次读到的 BP 往往还是旧的；真正的物理停充/恢复
+                               由守护在 3~5 秒内完成，补一次 4.5 秒的校正才能落到正确颜色。 */
                             ui.postDelayed(new Runnable() {
                                 @Override public void run() { applyState(readStateFile()); }
                             }, 1500);
+                            ui.postDelayed(new Runnable() {
+                                @Override public void run() { applyState(readStateFile()); }
+                            }, 4500);
                         } else {
                             applyState(before);          // 回滚
                             toast(err != null ? err : "操作失败 · 请打开「旁路供电」授权 root");

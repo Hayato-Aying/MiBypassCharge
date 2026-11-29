@@ -21,7 +21,7 @@ pin() {
     [ -d "/proc/$p" ] || continue
     _a=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)
     [ "$_a" = "-900" ] || echo -900 > "/proc/$p/oom_score_adj" 2>/dev/null
-    for f in /sys/fs/cgroup/uid_*/pid_"$p"/cgroup.freeze; do
+    for f in /sys/fs/cgroup/apps/uid_*/pid_"$p"/cgroup.freeze; do
       [ -f "$f" ] || continue
       [ "$(cat "$f" 2>/dev/null)" = "1" ] && echo 0 > "$f" 2>/dev/null
     done
