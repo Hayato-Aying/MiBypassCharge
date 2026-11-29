@@ -6,7 +6,8 @@
 
 ## 本版改动
 
-三件事：**删掉「用到多少才充」**，**重排通知文案**，**修三处边界 bug**。
+六件事：**删掉「用到多少才充」**、**通知改由 App 发**、**重排通知文案**、
+**修三处边界 bug**、**熄屏后守护不再停摆**、**插电和改设置都立刻生效**。
 
 ### 1. 删掉「用到多少才充」（`THRESHOLD_OFF`）
 
@@ -23,7 +24,34 @@
 老配置里的 `THRESHOLD_OFF=` 行不会被主动清除（`load_conf` 只读不写多余键），
 但它已经没有任何代码读它，留着无害。
 
-### 2. 重排通知文案
+### 2. 通知改由 App 发（带 App 图标）
+
+以前所有提醒都是 root 跑 `cmd notification post`，通知挂在 `com.android.shell` 名下：
+图标是系统的灰图，点开也进不了 App。现在优先让磁贴 App 自己发，发不出去才回落 shell。
+
+| 通道 | 触发方式 | 实测结果 |
+|---|---|---|
+| **ContentProvider**（实际用的这条） | `content call --uri content://…tile.notify --method notify --arg "文案"` | 稳定。provider 调用必须同步返回，AMS 只能真把进程拉起来跑完 `call()`，不受「后台不许启动」限制；`am force-stop` 之后也能一次成功 |
+| 广播 | `am broadcast -n …/.NotifyReceiver` | 废掉。AMS 记 `DELIVERED`、进程也冷启动了，但 `onReceive` 不执行，`dumpsys notification` 里查不到任何记录 |
+| Service | `am start-service -n …/.NotifyService` | 废掉。App 不在前台必拒：`Error: app is in background uid … procs:0` |
+
+两个仍在的兜底细节：HyperOS 的 freezer 会把 App 冻住，发之前先解冻（`cgroup.freeze` 写 0，
+没有冻结位的机器走 `am unfreeze`）；provider 返回里没有 `ok=true` 就回落 shell 通道——
+根因是「通知发不出去」比「图标丑一点」严重得多。
+
+连带的三处配套改动：
+
+- **新增三个类**（`NotifyProvider` / `NotifyReceiver` / `NotifyService`）和
+  `POST_NOTIFICATIONS` 权限声明。这三个类必须一起装，缺一个通知链路就断
+- **安装时授权**（`bg-tile-install.sh`）：Android 13+ 的通知权限是运行时权限。
+  `pm install` 完不要马上 `pm grant`——HyperOS 上这时授权会静默不生效，要 `dumpsys`
+  校验、最多重试 5 轮；另外 `pm install -g` 之后 UID 级 `POST_NOTIFICATION` appops
+  仍是 `ignore`，得撤一次再授一次才同步成 `allow`
+- **撤通知也走 provider**（`content call --method cancel`），进程不在也能冷启动撤干净
+
+老机型 / 没装 App 时行为与旧版完全一致（`tile_installed` 按包目录判断，退回 shell 通道）。
+
+### 3. 重排通知文案
 
 原则：**只在"状态自己变了"时提醒，用户自己动手时不打扰**。
 
@@ -50,7 +78,12 @@
 su -c 'sh /data/adb/modules/MiBypassCharge/bin/bg-ctl.sh set NOTIFY 1'
 ```
 
-### 3. 修三处边界 bug（真机验证过）
+（走 shell 兜底通道时还有两个坑要绕：root 直接 `cmd notification post` 会被 HyperOS
+静默丢弃，得降权到 `su 2000`；而这条通知撤不干净——本机 `cmd notification` 没有
+`cancel` 子命令，`hide_ui()` 只能用 `snooze` 顶替，但 `snooze` 屏蔽的是这个 key 的
+**未来**通知，所以每次 post 前都要先 `unsnooze`，否则拔一次电就会静默一整天。）
+
+### 4. 修三处边界 bug（真机验证过）
 
 1. **阈值相等不停充**：阈值裁决原来用 `-gt`（严格大于），电量恰好等于停充点
    （比如充到 80.0% 正好停在 80）会一直充过头。三处裁决（`bg-daemon.sh` 两处、
@@ -62,23 +95,86 @@ su -c 'sh /data/adb/modules/MiBypassCharge/bin/bg-ctl.sh set NOTIFY 1'
    再发文案，会把「正在旁路充电」误报成「已到阈值 X%」。现在先判 `PLUG_NEW`
    （插电事件）和当前 `BP` 状态：已经旁路就发「正在旁路充电」，再进入 `MODE=auto`。
 
+### 5. 熄屏后守护不再停摆
+
+熄屏一段时间后内核进 suspend，root shell 里的 `sleep` 跟着停表，守护就「不走了」：
+到阈值不停充、也不发提醒（就是「熄屏时充到设定值既不通知也不自动停」）。
+
+这台机的内核 abstract wakelock 可用（`/sys/power/wake_lock` 可写，写名字即持锁），
+所以**插电期间持一把 `mibypass_daemon` 锁**让 CPU 不进 suspend，拔电立刻释放，
+不影响平时待机。持锁条件是「插着电 + 功能开着」，其余时候一把锁都不留。
+
+锁必须在四个地方显式释放，否则整机再也进不了 suspend（比通知失效严重得多）：
+`bg-daemon.sh` 退出、`bg-ctl.sh` 关功能、`uninstall.sh` 卸载、`service.sh` 开机清理
+（上次关机没走 `on_exit` 时锁会残留在内核里）；`bg-supervise.sh` 每次拉起守护前
+也无条件放一次——守护可能是被 `kill -9` 干掉的，`on_exit` 没机会跑。
+
+### 6. 插电、改设置都立刻生效
+
+**插拔检测改成轮询**。以前靠 `logcat -b events -s battery_status`，号称 0 延迟；
+实测这台机的 events buffer 是空的：`logcat -b events -t 3000`
+只有开机那 66 行 auditd、时间戳停在几个月前，盯着看 6 秒零新增。也就是说这个监听器
+从装上那天起就没工作过，`.plugged` 文件至今不存在——而它不工作还不报错，守护就一直
+睡到自然醒，未插电时 `next_interval` 是 60 秒，于是「插上电 → 旁路 → 通知」最坏等 76 秒。
+
+两条事件源都实测排除了（`uevent` 不是阻塞读；sysfs 不支持 inotify；本机没有 netlink 工具），
+所以退化成轮询：每 2 秒读 `usb`/`ac`/`wireless`/`dc` 四个口的 `online` 拼成签名，
+变了就唤醒守护。4 个小文件用 shell 内建 `read` 读、不 fork，开销比常驻 logcat 还低。
+插拔延迟从「最坏 60 s」变成「最坏 2 s」，且不依赖任何系统日志行为。
+
+**叫醒机制重做**。以前唤醒靠 `kill -USR1`，但 mksh 在 `wait` 子进程时用 `sigsuspend`，
+信号会被屏蔽，实测守护根本收不到。现在守护把「自己的 pid + 当前 `sleep` 的 pid」写进
+`.sleep_pid`（`nap()` 每次 sleep 前后更新），`bg-watch.sh` 和 `bg-ctl.sh` 直接杀掉那个
+`sleep`，`wait` 立刻返回。另加一个 `.wake` 标志兜底：万一没杀到（守护恰好在跑一轮、
+没有子进程），这一轮收尾时看到标志就跳过 `nap` 立刻再跑一轮——这是「有时候插了电
+没反应」的主因。
+
+不能改用 `pgrep -P` 或 `/proc/<pid>/task/<pid>/children`：本机 toybox 的 `pgrep -P`
+列不出子进程（`ps` 里明明有 `26556 11210 sleep 3`，`pgrep -P 11210` 返回空），
+而这台内核（5.15.194）没开 `CONFIG_PROC_CHILDREN`，`children` 文件直接不存在。
+所以只能由守护自己把 pid 写出来；`bg-watch.sh` 里仍留 `pgrep` 兜底，换台机型能列出来时
+不至于没路走。
+
+**`set MODE` / `set THRESHOLD_ON` 也走同一套叫醒**。以前只有 `flip` 会叫醒守护，
+`reconcile` 只发了个会被屏蔽的 `USR1`，于是 WebUI 改完设置、守护没醒，
+下一轮 `save_conf` 用内存里的旧值把刚写进 `config.conf` 的新值整个覆盖回去——
+用户看到的就是「设置了没生效」。现在 `bg-ctl.sh` 的 `wake_daemon()` 统一走 `.sleep_pid`。
+
+**`flip` 改成只落意图**。以前磁贴点一下当场同步执行 `bypass_on_now` / `bypass_off_now`：
+开是毫秒级，但关必须先写 `0x2`、等 `CLEAR_GAP`（默认 3 秒）再写 `0`，抢不到 `flock`
+时两次写各还要重试 6×0.2 秒，最坏约 5.4 秒。现在 `flip` 只写意图、立刻返回，
+物理停充/恢复交给守护下一轮（3~5 秒内完成）。磁贴因此不再有「关了却报 su 超时」，
+但状态颜色要晚一点才对，所以 `BypassTile` 除原来的 1.5 秒校正外又补了一次 4.5 秒的。
+
 ## 相对 v1.8.1 的差异
 
 v1.8.1 是一轮审计修复（阈值持久化、`flip` 带方向、`WATCH` 常开、`smart_clear`
-加重试、WebUI 阈值输入防刷新覆盖），**充电裁决仍是滞回双阈值，通知只有四种旧文案**。
+加重试、WebUI 阈值输入防刷新覆盖），**充电裁决仍是滞回双阈值，通知只有四种旧文案、
+全部挂在 `com.android.shell` 名下，插拔监听实际上从来没工作过**。
 v1.8.2 在它之上加了：
 
 | 改动 | v1.8.1 | v1.8.2 |
 |---|---|---|
 | 阈值裁决 | 滞回双阈值（`THRESHOLD_ON` / `THRESHOLD_OFF`） | 纯单阈值：`≥` 停充点就停，掉下去才恢复 |
 | 「用到多少才充」旋钮 | 有（改了也没用） | 删掉 |
+| 通知来源 | 只有 root `cmd notification post`，挂在 `com.android.shell`，图标是系统灰图 | 优先走 App 的 `ContentProvider`（带 App 图标，点开进 App），发不出去才回落 shell |
+| 通知权限 / 安装 | 无需运行时权限 | 新增 `POST_NOTIFICATIONS`，安装脚本 `pm grant` + `dumpsys` 校验 + appops `ignore→allow` 修正 |
+| 三个通知类 | 无 | 新增 `NotifyProvider`（实际生效）/ `NotifyReceiver` / `NotifyService`（后两条实测废掉，留作入口） |
 | 通知文案 | 四种旧文案（`旁路供电守护已启动` / `已开启旁路电量 80%` / `阈值充电` / `已恢复充电`） | 按上表重排，手动操作不打扰 |
+| 手动切换时 | 发通知 | 一律不发（`MANUAL_TICK` 抑制） |
 | 阈值相等 | `-gt`，恰好等于停充点会充过头 | `-ge`，到位就停 |
 | 恰好到停充点时的轮询 | 最多多等一个巡检周期（30 s） | 快轮询（2 s）立刻裁决 |
 | 已旁路时插电的通知 | 误报「已到阈值 X%」 | 发「正在旁路充电」 |
+| 熄屏后 | 内核 suspend，`sleep` 停表，守护不走了（到阈值不停充也不通知） | 插电期间持 `mibypass_daemon` wakelock，拔电释放；四处显式兜底解锁 |
+| 插拔检测 | `logcat -b events -s battery_status`，本机 events buffer 是空的，从装上起就没工作过 | 每 2 秒轮询 `usb`/`ac`/`wireless`/`dc` 的 `online` 签名，插拔延迟 60 s → 2 s |
+| 叫醒守护 | `kill -USR1`，mksh 在 `wait` 时屏蔽信号，收不到 | 守护自报 `.sleep_pid`，直接杀 `sleep`；`.wake` 标志兜底 |
+| `set MODE` / `set THRESHOLD_ON` | 叫不醒守护 → 下一轮 `save_conf` 把新值覆盖回旧值（「设置了没生效」） | 统一走 `wake_daemon()`，改完立刻生效 |
+| `flip` | 同步执行物理停充/恢复，关一路 ≥3 s（最坏 5.4 s），磁贴易报 su 超时 | 只落意图立刻返回，物理操作交给守护；磁贴补一次 4.5 s 状态校正 |
+| 磁贴解冻的 cgroup 路径 | `/sys/fs/cgroup/uid_*/…` | `/sys/fs/cgroup/apps/uid_*/…`（这台内核的实际布局，旧路径从来没命中过） |
 
 从 v1.8.1 升上来配置不用动：`THRESHOLD_ON` 还是「充到多少停」，
-多出来的 `THRESHOLD_OFF=` 行没人读了，留着无害。
+多出来的 `THRESHOLD_OFF=` 行没人读了，留着无害。App 需要一起升级到本版
+（旧版 App 没有 `NotifyProvider`，会一直走 shell 兜底通道，功能不受影响）。
 
 ## 与上游 v1.8.0 的差别
 
@@ -101,9 +197,9 @@ v1.8.2 在它之上加了：
 - **`flip` 明确带方向**：`flip on` / `flip off` / `flip cancel`，无参数的旧形式保留给
   已安装的旧磁贴（按 `MODE` 翻转）。WebUI 和磁贴都不再让后台猜意图
 - **写节点加重试**：`smart_clear` 两次写都加了重试，`flock` 抢不到锁不再静默
-- **插拔监听固定常开**：界面上的开关取消，`WATCH` 恒为 1。`logcat -b events` 只收
-  `battery_status` 一个 tag，约 0.23% 单核；关掉反而让「按阈值自动 + 刚插上」
-  最多等一个巡检周期才停充
+- **插拔监听固定常开**：界面上的开关取消，`WATCH` 恒为 1。关掉反而让
+  「按阈值自动 + 刚插上」最多等一个巡检周期才停充。检测方式本版从 logcat 改成了
+  2 秒轮询（见上文），不再依赖系统日志行为
 
 ### WebUI
 
@@ -165,7 +261,7 @@ echo 0   > /sys/class/qcom-battery/smart_chg
 |---|---|
 | `sh -n`（`module/bin/*.sh`） | 3/3 通过（设备 `/system/bin/sh -n`） |
 | 假 sysfs 仿真：6 个通知场景 | 全部符合文案表，见下 |
-| 打包（含 CRLF 校验） | 18 文件、101732 字节 |
+| 打包（含 CRLF 校验） | 17 文件、100725 字节 |
 
 仿真方式：`SYSFS_ROOT` + `DATA_DIR_OVERRIDE` 指向 `/data/local/tmp/mbtest`，造好
 `power_supply/battery`、`usb`、`qcom-battery` 节点和 `config.conf`，另起一个循环
@@ -189,7 +285,8 @@ echo 0   > /sys/class/qcom-battery/smart_chg
 2. 100% 时主循环先发 `已充满`，紧接着 `do_on` 又发 `已到阈值 100%，转旁路充电`，
    同 id 后发覆盖，用户看到的是错的那条。`do_on` 里加了「已充满就不发」。
 
-下面这些结果来自 v1.8.0-fork.1（代码与 v1.8.2 只差 v1.8.1 的 5 处修复 + 本版的通知）：
+下面这些结果来自 v1.8.0-fork.1，**当时的代码和本版差得比较远了**（中间隔了 v1.8.1 的
+5 处审计修复和本版的全部改动），只作为基础充电链路曾经跑通的记录，不代表本版逐项复测过：
 
 | 项目 | 结果 |
 |---|---|
@@ -201,6 +298,16 @@ echo 0   > /sys/class/qcom-battery/smart_chg
 
 4 个 SKIP 是需要插着电才能测的项（阈值裁决、重启后重新停充、关/开总开关后的
 充电恢复）。插电补跑那一轮还没做，所以不写「全过」。
+
+**本版新增的部分里，下面这些没有在真机上验证过**，只用静态检查和假 sysfs 仿真过了：
+
+| 项目 | 状态 |
+|---|---|
+| App 通知通道（`content call` → `NotifyProvider`） | 真机上手动跑通过（含 `am force-stop` 后冷启动），但没做长时间回归 |
+| 熄屏保活 wakelock | 未真机验证。逻辑是「插电且功能开着就持锁」，最坏情况是多耗一点电 |
+| `bg-watch.sh` 改 2 秒轮询 | 未真机验证（本版没有在真机上做过插拔计时） |
+| `.sleep_pid` 叫醒 | 未真机验证 |
+| `flip` 只落意图 | 未真机验证（磁贴的 4.5 秒补校正也就没实测过） |
 
 ## 实测环境
 
