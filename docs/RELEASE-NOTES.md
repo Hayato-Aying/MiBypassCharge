@@ -104,9 +104,9 @@ su -c 'sh /data/adb/modules/MiBypassCharge/bin/bg-ctl.sh set NOTIFY 1'
 所以**插电期间持一把 `mibypass_daemon` 锁**让 CPU 不进 suspend，拔电立刻释放，
 不影响平时待机。持锁条件是「插着电 + 功能开着」，其余时候一把锁都不留。
 
-锁必须在四个地方显式释放，否则整机再也进不了 suspend（比通知失效严重得多）：
+锁必须在五处显式释放，否则整机再也进不了 suspend（比通知失效严重得多）：
 `bg-daemon.sh` 退出、`bg-ctl.sh` 关功能、`uninstall.sh` 卸载、`service.sh` 开机清理
-（上次关机没走 `on_exit` 时锁会残留在内核里）；`bg-supervise.sh` 每次拉起守护前
+（上次关机没走 `on_exit` 时锁会残留在内核里），以及 `bg-supervise.sh` 每次拉起守护前
 也无条件放一次——守护可能是被 `kill -9` 干掉的，`on_exit` 没机会跑。
 
 ### 6. 插电、改设置都立刻生效
@@ -165,7 +165,7 @@ v1.8.2 在它之上加了：
 | 阈值相等 | `-gt`，恰好等于停充点会充过头 | `-ge`，到位就停 |
 | 恰好到停充点时的轮询 | 最多多等一个巡检周期（30 s） | 快轮询（2 s）立刻裁决 |
 | 已旁路时插电的通知 | 误报「已到阈值 X%」 | 发「正在旁路充电」 |
-| 熄屏后 | 内核 suspend，`sleep` 停表，守护不走了（到阈值不停充也不通知） | 插电期间持 `mibypass_daemon` wakelock，拔电释放；四处显式兜底解锁 |
+| 熄屏后 | 内核 suspend，`sleep` 停表，守护不走了（到阈值不停充也不通知） | 插电期间持 `mibypass_daemon` wakelock，拔电释放；五处显式兜底解锁 |
 | 插拔检测 | `logcat -b events -s battery_status`，本机 events buffer 是空的，从装上起就没工作过 | 每 2 秒轮询 `usb`/`ac`/`wireless`/`dc` 的 `online` 签名，插拔延迟 60 s → 2 s |
 | 叫醒守护 | `kill -USR1`，mksh 在 `wait` 时屏蔽信号，收不到 | 守护自报 `.sleep_pid`，直接杀 `sleep`；`.wake` 标志兜底 |
 | `set MODE` / `set THRESHOLD_ON` | 叫不醒守护 → 下一轮 `save_conf` 把新值覆盖回旧值（「设置了没生效」） | 统一走 `wake_daemon()`，改完立刻生效 |
@@ -259,7 +259,7 @@ echo 0   > /sys/class/qcom-battery/smart_chg
 
 | 项目 | 结果 |
 |---|---|
-| `sh -n`（`module/bin/*.sh`） | 3/3 通过（设备 `/system/bin/sh -n`） |
+| `sh -n`（`module/bin/*.sh`） | 当时 bin 下 3 个脚本全通过（设备 `/system/bin/sh -n`）；本版重写的几个脚本没重跑 |
 | 假 sysfs 仿真：6 个通知场景 | 全部符合文案表，见下 |
 | 打包（含 CRLF 校验） | 17 文件、100725 字节 |
 
