@@ -1,10 +1,70 @@
-# MiBypassCharge v1.8.2 发行说明
+# MiBypassCharge v1.8.3 发行说明
 
 这是 [ChangXYZ-CPU/MiBypassCharge](https://github.com/ChangXYZ-CPU/MiBypassCharge) v1.8.0
 的个人 fork，只在自己一台 Redmi K70 上验证，**不是上游官方发布**。
 上游改动史见 `变更说明.md`（历史档，里面的路径仍是旧的 `bypass_guard`）。
 
-## 本版改动
+## 本版改动（相对 v1.8.2）
+
+两件事：**拔电自动撤通知**、**清理死代码**。没有新增功能开关。
+唯一的行为修正是撤通知的判据（见下面 1.1），它只决定「什么时候撤通知」，不碰任何充电决策。
+
+### 1. 拔电自动撤掉本模块的通知
+
+以前拔掉充电器后，通知栏里那条「正在充电」/「已充满」会一直挂着，得手动划掉。
+现在守护每轮检测到**插着电 → 没插电**这个下降沿就调 `hide_ui()` 把通知撤干净，
+并记一行 `拔电 → 撤掉本模块通知`。
+
+三个实现要点：
+
+- **挂在主循环，不挂 `do_off()`**。`do_off()` 只在「旁路中拔电」时被调用，普通充电
+  （`BP=0`）拔电根本不走那里，挂那儿会漏掉一大半场景
+- **不受 `MANUAL_TICK` 影响**。手动切过一次再拔电，残留的「正在充电」照样要清
+- **开机首轮不撤**（沿变量为空时跳过），避免白跑一次 provider 冷启动
+
+撤通知复用现成的 `hide_ui()`（`content call --method cancel`），App 进程不在也能
+冷启动撤干净，不需要新写 Java、不需要前台服务。
+
+#### 1.1 判据改用 `plug_online()`（修「会消失但很慢」）
+
+第一版把下降沿挂在 `ONCH`（`on_charger()` 的结果）上，真机上是「通知会消失，但慢」，
+用户 2026-12-02 报的现象是亮屏二十多秒才走。根因是判据选错：`on_charger()` 末尾有一层
+`STATUS` 兜底（`Charging*` / `Full*` / `Not charging` 都算插电），而拔电后电池状态字往往
+还要挂几十秒才翻成 `Discharging`。这几十秒里 `on_charger()` 仍返回「插着电」→ 下降沿不成立
+→ 该轮不撤；而插拔边沿已被 `bg-watch.sh` 消费掉、不会二次唤醒，只能干等一个巡检周期
+（`ONCH=1` 时 `next_interval()` 给的是 30 秒）。现场日志吻合：慢路径 13:53:18 → 13:53:46
+差 28 秒，同一份日志里的快路径只差 2 秒。
+
+修法是新增 `plug_online()`，只看**供电口**、不看电池状态字：`usb/online` 为 1，或
+`usb/voltage_now` 大于 4 V（旁路中 `usb/online` 偶尔短暂为 0 而 VBUS 还在），或
+`ac` / `wireless` / `dc` 任一 `online` 为 1。拔电撤通知改用它，`LAST_PLUG` 与 `LAST_ONCH`
+分开记。一个供电口都读不到时（换机型 sysfs 布局不同）退回 `on_charger()` 的结论，
+避免恒判「未插电」导致通知永远撤不掉。
+
+**`on_charger()` 一个字没改**，充电决策（停充、恢复、旁路）仍全走它——那层兜底是防
+抖动静电导致 `do_off()` → `smart_clear()` 连锁松停充位的，不能动。`plug_online()`
+只服务于「要不要撤通知」这一件事。
+
+### 2. 清理死代码
+
+两轮只读审计找出 7 处死代码 + 2 处冗余，全部删除，**不改任何功能行为**：
+
+| 文件 | 删掉的东西 |
+|---|---|
+| `bin/bg-lib.sh` | `notify_thaw()`（无人调用）、`_mig` 恒假分支、`POLL` 默认值/读写；`push_ui()` 里与 `notify()` 重复的 `NOTIFY` 判断 |
+| `bin/bg-daemon.sh` | `wait_charging()`（无人调用）、`LAST_EN`、`LAST_IDLE`、`LAST_BP`（只写不读） |
+| `bin/bg-ctl.sh` | `set` 白名单里的 `POLL`；`on\|pause` 里只喂日志的 `lvl` 钳位 |
+
+判定方式是对每个嫌疑符号统计「定义 / 读 / 写」三类出现次数，全为写或零引用才判死，
+不靠单次 grep 漏配下结论。删后 `bg-lib.sh` 582 → 559 行、`bg-daemon.sh` 525 → 516 行、
+`bg-ctl.sh` 468 → 466 行。（随后 1.1 的 `plug_online()` 又给 `bg-lib.sh` 加了 39 行、
+`bg-daemon.sh` 加了 14 行，最终 598 / 530 / 466 行。）
+
+**唯一对外可见的接口变化**：`bg-ctl.sh set POLL` 从「静默成功但无作用」变成返回
+`ERR|unknown key`。WebUI 与磁贴都不发这个键，实际使用不受影响；老配置里残留的
+`POLL=` 行也没人读了，留着无害。
+
+## v1.8.2 的改动
 
 六件事：**删掉「用到多少才充」**、**通知改由 App 发**、**重排通知文案**、
 **修三处边界 bug**、**熄屏后守护不再停摆**、**插电和改设置都立刻生效**。
@@ -231,7 +291,7 @@ KernelSU → 模块 → 从本地安装 → 选 zip → 重启。装完桌面会
 自己打包：
 
 ```bash
-sh build.sh     # 生成 MiBypassCharge-v1.8.2.zip
+sh build.sh     # 生成 MiBypassCharge-v1.8.3.zip
 ```
 
 ## 卸载与救急
@@ -249,6 +309,42 @@ echo 0   > /sys/class/qcom-battery/smart_chg
 仍不行就重启手机（sysfs 不落盘，重启必然复位）。
 
 ## 验证情况
+
+### v1.8.3（本版）
+
+本版是「加一个功能 + 修一处撤通知的判据 + 删死代码」，没有动充电决策逻辑，验证分三层：
+
+| 项目 | 结果 |
+|---|---|
+| `sh -n`（`module/bin/` 全部 10 个脚本） | 全通过。用设备侧 `/system/bin/sh`（mksh R59）逐个 `-n`，不是宿主 bash |
+| 死符号交叉核对 | `notify_thaw` / `POLL` / `_mig` / `wait_charging` / `LAST_IDLE` / `LAST_BP` / `THRESHOLD_OFF` 代码出现次数均为 0（剩余命中全是注释与文档散文） |
+| 打包（含 CRLF 校验） | 18 个条目（17 文件 + `README.txt`），无 CRLF，见下方打包校验 |
+
+**拔电撤通知**用假 sysfs 端到端跑过 10 个场景，方式是 `SYSFS_ROOT` +
+`DATA_DIR_OVERRIDE` 指向 `/data/local/tmp/mbtest`，造好 `power_supply/battery`、
+`usb`、`qcom-battery` 节点和 `config.conf`，把 `push_ui` / `hide_ui` 换成打印，
+按 `bg-daemon.sh` 主循环里通知那两段逐行复刻逐 tick 驱动：
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 插电首轮 | 只初始化，不发不撤 | `ONCH=1 FIRST=1`，无输出 ✓ |
+| 插电稳态 | 安静 | 无输出 ✓ |
+| 拔电（`status` 已翻 `Discharging`） | `hide_ui` 一次 | `HIDE` + `拔电 → 撤掉本模块通知` ✓ |
+| 拔电稳态 | 不重复撤 | 无输出 ✓ |
+| **拔电但 `status` 仍 `Charging`（就是用户报的慢路径）** | **同一 tick 就撤** | **`PLUG=0` 立刻 `HIDE`；旧判据 `ONCH=1` 在这里会漏 ✓** |
+| 上一条之后 `status` 才翻成 `Discharging` | 不重复撤 | 无输出 ✓ |
+| 重新插电 | 发「正在充电」 | `PLUG_NEW=1` ✓ |
+| 手动切 `force_off` 那一轮 | 静默 | `MANUAL=1 FIRST=1`，无输出 ✓ |
+| 手动切换后再拔电 | 仍然要撤 | `HIDE` ✓ |
+| 充满后拔电 | 「已充满」后拔电要撤 | `PUSH 已充满` → `HIDE` ✓ |
+| `usb.online=0` 但 VBUS 仍在（旁路瞬间） | 不误撤 | `PLUG=1`，无输出 ✓ |
+| 供电口全部读不到（换机型） | 退回状态字判据 | `PLUG=1` → 拔电 `HIDE` ✓ |
+
+**没有在真机上验证**：K70 这一版发布时不在线，插拔实测、`hide_ui` 在真实
+HyperOS 通知栏里的观感都没跑过。仿真只证明「决策路径会不会调 `hide_ui`」，
+不证明「撤得干不干净、撤得快不快」。
+
+### v1.8.2 当时记录
 
 **v1.8.2 的三处边界修复已在真机（Redmi K70）验证过控制决策路径**：
 阈值相等停充（`-ge`）、到位快轮询裁决、已旁路插电的通知文案——

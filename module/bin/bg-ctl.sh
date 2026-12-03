@@ -236,7 +236,7 @@ case "$cmd" in
         write_tile_state
         echo "OK"
         ;;
-      POLL|CHECK_INTERVAL|NOTIFY|BACKEND|SMART_MODE|FALLBACK)
+      CHECK_INTERVAL|NOTIFY|BACKEND|SMART_MODE|FALLBACK)
         set_key "$k" "$v"; load_conf
         echo "OK"
         ;;
@@ -257,10 +257,8 @@ case "$cmd" in
       echo "ERR|未插电，旁路无意义"
       exit 1
     fi
-    # 立刻生效：停充电量取"当前电量"，不看阈值（阈值 85 而当前 70 时写 85 是不会停的）
-    lvl=$LEVEL
-    [ -z "$lvl" ] && lvl=80
-    [ "$lvl" -lt 20 ] 2>/dev/null && lvl=20
+    # 立刻生效：停充电量取"当前电量"，不看阈值（阈值 85 而当前 70 时写 85 是不会停的）。
+    # 钳位不在这里做：bypass_on_now() 内部会按 20~100 钳好再写，这里只记日志。
     set_key MODE force_on; MODE=force_on
     bypass_on_now
     # 只做 3 秒快速确认，确认不到也算"指令已下发"（PD 重协商本来就要几秒）
@@ -270,7 +268,7 @@ case "$cmd" in
       if is_stopped; then ok=1; break; fi
       i=$((i + 1))
     done
-    logi "ctl on level=$lvl stopped=$ok cur=$CUR"
+    logi "ctl on level=${LEVEL:-80} stopped=$ok cur=$CUR"
     write_tile_state
     # 手动切换一律不通知（用户要求）：只回显给调用方，不弹通知栏
     if [ "$ok" = "1" ]; then echo "OK"; else echo "OK|已下发，等待电池停充（当前 ${CUR}µA）"; fi

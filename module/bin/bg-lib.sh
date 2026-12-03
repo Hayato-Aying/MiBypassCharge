@@ -55,7 +55,6 @@ INPUT_SUSPEND=$QB/input_suspend
 DEFAULT_CONF='ENABLED=1
 MODE=auto
 THRESHOLD_ON=80
-POLL=3
 CHECK_INTERVAL=30
 WATCH=1
 BACKEND=smartchg
@@ -68,7 +67,6 @@ MANUAL_FROM='
 
 load_conf() {
   . "$CONF" 2>/dev/null
-  [ -z "$POLL" ] && POLL=3
   [ -z "$CHECK_INTERVAL" ] && CHECK_INTERVAL=30
   # 插拔监听已固定常开（界面上的开关去掉了）：它靠 uevent 阻塞读，不是轮询，
   # 代价约 0.23% 单核；换来的是插上/拔掉立刻被发现。关掉它就得靠巡检，
@@ -86,9 +84,8 @@ load_conf() {
   # 原来这里有一条 v1.7.2 的迁移，会把 force_off 强行改回 auto；那样磁贴关掉后
   # 一切回 auto，而 auto 在电量≥阈值时本来就该继续旁路，表现就是"关不掉"。
   # 迁移已删：force_off = 真·恢复充电，充满后由守护自动交回 auto。
-  _mig=0
   # 老配置缺新字段时补写回去（否则界面读不到、升级后一直用默认值）
-  if ! grep -q '^WATCH=' "$CONF" 2>/dev/null || ! grep -q '^CHECK_INTERVAL=' "$CONF" 2>/dev/null || [ "$_mig" = "1" ]; then
+  if ! grep -q '^WATCH=' "$CONF" 2>/dev/null || ! grep -q '^CHECK_INTERVAL=' "$CONF" 2>/dev/null; then
     save_conf
   fi
 }
@@ -98,7 +95,6 @@ save_conf() {
     echo "ENABLED=$ENABLED"
     echo "MODE=$MODE"
     echo "THRESHOLD_ON=$THRESHOLD_ON"
-    echo "POLL=$POLL"
     echo "CHECK_INTERVAL=$CHECK_INTERVAL"
     echo "WATCH=$WATCH"
     echo "BACKEND=$BACKEND"
@@ -253,6 +249,45 @@ on_charger() {
   case "$STATUS" in
     Charging*|Full*|"Not charging") return 0 ;;
   esac
+  return 1
+}
+
+# 物理插电判据：只看供电口 online 与 VBUS，不看电池状态字。
+# 只给「拔电撤通知」用，不参与任何充电决策 —— 决策仍旧走 on_charger()。
+# 为什么需要它：on_charger() 末尾有 STATUS 兜底，拔电之后电池状态字往往还要挂几十秒
+# 才从 Charging 翻成 Discharging，那一轮 on_charger 仍返回「插着电」→ 撤通知的下降沿
+# 不成立，而插拔边沿已经被 bg-watch 消费掉、不会二次唤醒 → 只能干等一个巡检周期。
+# 现场（2026-12-02 用户报「消失得慢」）：慢路径 13:53:18→13:53:46 差 28 秒，
+# 同一份日志里的快路径只差 2 秒，差别就在那次 tick 有没有踩中状态字兜底。
+# VBUS 兜底保留（旁路中 usb.online 偶尔短暂为 0 而 VBUS 还在），只去掉状态字那一层。
+plug_online() {
+  _pf=0
+  _po=""
+  read -r _po 2>/dev/null < "$PS/usb/online"
+  if [ -n "$_po" ]; then
+    _pf=1
+    [ "$_po" = "1" ] && return 0
+  fi
+
+  _pov=""
+  read -r _pov 2>/dev/null < "$PS/usb/voltage_now"
+  chk_set "$_pov"
+  [ "$_N" -gt 4000000 ] && return 0
+
+  for _pc in ac wireless dc; do
+    _pol=""
+    read -r _pol 2>/dev/null < "$PS/$_pc/online"
+    if [ -n "$_pol" ]; then
+      _pf=1
+      [ "$_pol" = "1" ] && return 0
+    fi
+  done
+
+  # 一个供电口都读不到（换台机型 sysfs 布局不同）：退回电池状态字判据，
+  # 否则 plug_online 会恒为「未插电」，拔电沿永远不成立、通知永不撤。
+  if [ "$_pf" = "0" ]; then
+    on_charger && return 0
+  fi
   return 1
 }
 
@@ -430,24 +465,6 @@ write_tile_state() {
 # App 没装时退回原来那条，行为与旧版一致。
 NOTIFY_PKG=com.changxyz.mibypasscharge.tile
 
-# HyperOS 的 freezer 把 App 冻住时，广播送不进去会被直接丢掉，
-# 所以发通知前顺手解一下冻：cgroup v2 的 freezer 位写 0。
-# 冻结位在 /sys/fs/cgroup/apps/uid_<uid>/pid_<pid> 下，老内核只有一层 uid_<uid>，两处都试。
-notify_thaw() {
-  for p in $(pidof "$NOTIFY_PKG" 2>/dev/null); do
-    [ -d "/proc/$p" ] || continue
-    _hit=0
-    for f in /sys/fs/cgroup/apps/uid_*/pid_"$p"/cgroup.freeze \
-             /sys/fs/cgroup/uid_*/pid_"$p"/cgroup.freeze; do
-      [ -f "$f" ] || continue
-      _hit=1
-      [ "$(cat "$f" 2>/dev/null)" = "1" ] && echo 0 > "$f" 2>/dev/null
-    done
-    # 没有 cgroup 冻结位的机器用 am 兜底（Android 14+ 才有这条命令）
-    [ "$_hit" = "1" ] || am unfreeze "$p" >/dev/null 2>&1
-  done
-}
-
 notify_via_app() {
   # shell → App 唯一可靠的一条路是 ContentProvider（App 里对应 NotifyProvider）：
   #   content call --uri content://<pkg>.notify --method notify --arg "<文案>"
@@ -507,9 +524,8 @@ notify() {
   notify_shell "$1"
 }
 
-# 没有壳 App 了，这里只做"纯文本通知"，NOTIFY=1 时才发
+# 没有壳 App 了，这里只做"纯文本通知"。NOTIFY 门控在 notify() 里做，这里不重复判。
 push_ui() {
-  [ "$NOTIFY" = "1" ] || return 0
   notify "$1"
 }
 

@@ -4,11 +4,10 @@
 # 执行层是 smart_chg 掩码（驱动级停充），不是 input_suspend。
 # 驱动自己保持状态，所以稳态不重写；只有连续几十秒"明显在充电"才补写一次。
 #
-# 省电（v1.5+）：轮询间隔按场景自适应，不再死守 3 秒
-#   旁路中 / 快到阈值 → POLL（3s）   要精确停充、要发现拔线
-#   插着电、离阈值还远 → POLL×5（15s） 电量涨得慢
-#   没插电           → POLL（30s）   这时什么都做不了，只需发现"插上了"
-#                                      （以前是 POLL×2，配合 watch 轮询后改回 POLL）
+# 省电（v1.5+）：轮询间隔按场景自适应，不再死守固定秒数
+#   旁路中 / 快到阈值 → CHECK_INTERVAL/10（最小 3s）  要精确停充、要发现拔线
+#   插着电、离阈值还远 → CHECK_INTERVAL               电量涨得慢
+#   没插电           → CHECK_INTERVAL                 这时什么都做不了，只需发现"插上了"
 #
 # 唤醒（v1.5+）：WebUI 改配置会发 SIGUSR1，nap 立刻被打断重新裁决，
 # 不用等睡满一个周期。
@@ -33,17 +32,14 @@ TICK=0
 STRIKES=0
 BACKOFF=0
 LAST_STATUS=""
-# 初始化为"当前阈值"，这样启动后的第一轮不会误触发重裁决。
-# 重裁决只应该由"用户改了阈值"触发；否则启动时电量刚好在阈值下一格（79/80），
-# 会被判成"该充电"，和驱动的补电行为打架，变成 79↔80 反复横跳。
-LAST_EN=$THRESHOLD_ON
 LAST_SMART=""
-LAST_IDLE=""
-# 通知用：记上一轮的「已充满 / 插着电 / 在旁路」。
+# 通知用：记上一轮的「已充满 / 插着电」。
 # 空串 = 还没测过，首轮只初始化不弹（否则每次开机都先弹一条假状态）。
 LAST_FULL=""
 LAST_ONCH=""
-LAST_BP=""
+# 拔电撤通知用的物理插电沿（plug_online，不看电池状态字）。
+# 与 LAST_ONCH 分开：LAST_ONCH 走 on_charger()，带 STATUS 兜底，拔电后会迟滞几十秒。
+LAST_PLUG=""
 # 通知用：记上一轮的 ENABLED/MODE，用来识别「用户刚手动切换过」。
 # 空串 = 首轮，不判定（首轮本来也不发通知）。
 LAST_ENABLED=""
@@ -109,7 +105,7 @@ nap() {
   echo "$$ 0" > "$DATA_DIR/.sleep_pid" 2>/dev/null
 }
 
-logi "=== daemon start $MODVER pid=$$ backend=$BACKEND mode=$MODE thr=$THRESHOLD_ON poll=$POLL ==="
+logi "=== daemon start $MODVER pid=$$ backend=$BACKEND mode=$MODE thr=$THRESHOLD_ON iv=$CHECK_INTERVAL ==="
 
 # 启动时无条件重置 BP，让主循环按当前电量重新裁决：
 # bp_on 只是我们自己的记账，而 smart_chg 是驱动级状态，进程退出时被 on_exit 清掉后，
@@ -145,19 +141,8 @@ wait_stopped() {
   return 1
 }
 
-wait_charging() {
-  i=0
-  while [ "$i" -lt "$1" ]; do
-    sleep 2
-    batt_info
-    is_charging && return 0
-    i=$((i + 1))
-  done
-  return 1
-}
-
 # 「停充位松开、电池重新进电」——和 is_stopped 互为反面。
-# do_off 以前等的是 wait_charging（要求负电流 >300mA），但电量贴着阈值时恢复充电
+# do_off 以前等的是「电池重新进电」（要求负电流 >300mA），但电量贴着阈值时恢复充电
 # 本身就只有涓流，24 秒等不到 → 又 smart_clear 一次再 sleep 4，一次「旁路→充电」
 # 要 30 秒才完成，观感就是「点了恢复，半天没动静」。
 # 现在只要不再处于停充态就算恢复（停充位已松、电流离开停充区）。
@@ -333,6 +318,10 @@ while true; do
   ONCH=0
   on_charger && ONCH=1
 
+  # 物理插电沿（只看供电口，不看电池状态字），只给下面的撤通知用。
+  PLUG=0
+  plug_online && PLUG=1
+
   # 插着电就持锁：熄屏后 CPU 不进 suspend，sleep 才继续走，到阈值才有机会停充/发通知。
   # 只在「插着电 + 功能开着」时持锁，拔电/关功能立刻放掉，平时待机不受影响。
   if [ "$ONCH" = "1" ] && [ "$ENABLED" = "1" ]; then
@@ -367,6 +356,23 @@ while true; do
       PLUG_NEW=1
     fi
   fi
+
+  # 拔电就撤掉本模块之前发出去的通知（2026-11-30 用户要求：拔电后自动清掉）。
+  # 必须挂在这里而不是 do_off()：普通充电（BP=0）拔电时 do_off 根本不会被调用，
+  # 只有旁路中拔电才会走到那里 —— 挂那儿会漏掉一大半场景。
+  # 不受 MANUAL_TICK 影响：手动切过一次再拔电，残留的「正在充电」照样要清。
+  # LAST_PLUG 为空是开机首轮，不撤（那时本来也没有本模块的通知）。
+  #
+  # 判据用 plug_online()（只看供电口），不用 ONCH：on_charger() 末尾有 STATUS 兜底，
+  # 拔电后电池状态字要挂几十秒才翻成 Discharging，那段时间 ONCH 仍是 1 →
+  # 下降沿不成立 → 这一轮不撤；而插拔边沿已被 bg-watch 消费掉、不会二次唤醒，
+  # 于是要干等一个巡检周期（默认 30 秒）才撤。用户 2026-12-02 报的「消失得慢」
+  # 就是这条路径（慢 28 秒 vs 快 2 秒）。
+  if [ -n "$LAST_PLUG" ] && [ "$LAST_PLUG" = "1" ] && [ "$PLUG" = "0" ]; then
+    hide_ui
+    logi "拔电 → 撤掉本模块通知"
+  fi
+  LAST_PLUG=$PLUG
   LAST_ONCH=$ONCH
   LAST_FULL=$_full
 
@@ -426,7 +432,6 @@ while true; do
         ;;
     esac
   fi
-  LAST_EN=$THRESHOLD_ON
 
   # 没插电就没必要维持旁路
   if [ "$ONCH" != "1" ] && [ "$MODE" != "force_on" ]; then
