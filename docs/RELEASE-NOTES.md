@@ -320,7 +320,7 @@ echo 0   > /sys/class/qcom-battery/smart_chg
 | 死符号交叉核对 | `notify_thaw` / `POLL` / `_mig` / `wait_charging` / `LAST_IDLE` / `LAST_BP` / `THRESHOLD_OFF` 代码出现次数均为 0（剩余命中全是注释与文档散文） |
 | 打包（含 CRLF 校验） | 18 个条目（17 文件 + `README.txt`），无 CRLF，见下方打包校验 |
 
-**拔电撤通知**用假 sysfs 端到端跑过 10 个场景，方式是 `SYSFS_ROOT` +
+**拔电撤通知**用假 sysfs 端到端跑过 12 个场景，方式是 `SYSFS_ROOT` +
 `DATA_DIR_OVERRIDE` 指向 `/data/local/tmp/mbtest`，造好 `power_supply/battery`、
 `usb`、`qcom-battery` 节点和 `config.conf`，把 `push_ui` / `hide_ui` 换成打印，
 按 `bg-daemon.sh` 主循环里通知那两段逐行复刻逐 tick 驱动：
