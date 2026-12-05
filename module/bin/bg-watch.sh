@@ -92,11 +92,16 @@ wake_daemon() {
     *bg-daemon.sh*) ;;
     *) return 0 ;;
   esac
-  # 先落一个待唤醒标志：万一下面杀不到 sleep（daemon 恰好正在跑一轮，没有子进程），
-  # daemon 这一轮收尾时会看到标志，跳过 nap 立刻再跑一轮。
-  # 这就是「有时候插了电没反应」的主因：杀不到就没人叫醒它，只能睡满整个轮询周期
-  # （旁路中 IV 给到 30s）。
-  echo 1 > "$DATA_DIR/.wake" 2>/dev/null
+  # 落一个待唤醒**计数**：万一下面杀不到 sleep（daemon 恰好正在跑一轮，没有子进程），
+  # daemon 这一轮收尾时会看到计数变了，跳过 nap 立刻再跑一轮。
+  # 用计数而不是布尔标志（v1.8.4 修复轮，用户报「短时间内插拔不灵敏」）：
+  # 一次 tick 里可能有多个插拔边沿，布尔标志只能表达"有过"，中间全丢。
+  # daemon 采样周期比插拔慢时（它自己看到的前后都是 PLUG=1），光靠采样永远发现不了
+  # 「拔了又插」，但计数变了就能判定这轮里确实发生过边沿 → 该发通知。
+  _wc=0
+  read -r _wc 2>/dev/null < "$DATA_DIR/.wake"
+  case "$_wc" in ''|*[!0-9]*) _wc=0 ;; esac
+  echo $((_wc + 1)) > "$DATA_DIR/.wake" 2>/dev/null
   # 杀掉 nap 里那个 sleep，wait 就会立刻返回，守护马上跑一轮。
   # 为什么不用 pgrep -P：本机 toybox 的 pgrep -P 列不出子进程 —— 实测 ps 里有
   # "26556 11210 sleep 3"，`pgrep -P 11210` 返回空，一个也杀不到；

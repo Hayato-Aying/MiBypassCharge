@@ -35,12 +35,13 @@ STRIKES=0
 BACKOFF=0
 LAST_STATUS=""
 LAST_SMART=""
-# 通知用：记上一轮的「已充满 / 插着电」。
+# 通知用：记上一轮的「已充满」。
 # 空串 = 还没测过，首轮只初始化不弹（否则每次开机都先弹一条假状态）。
 LAST_FULL=""
-LAST_ONCH=""
-# 拔电撤通知用的物理插电沿（plug_online，不看电池状态字）。
-# 与 LAST_ONCH 分开：LAST_ONCH 走 on_charger()，带 STATUS 兜底，拔电后会迟滞几十秒。
+# 物理插电沿（plug_online，不看电池状态字）。通知门控与撤通知**都用它**。
+# 以前通知门控用 LAST_ONCH（on_charger 的结果，带 STATUS 兜底），拔电后状态字
+# 要挂几十秒才翻，导致「拔了马上插」判不出上升沿 → 通知不来。v1.8.4 修复轮统一到 PLUG。
+# LAST_ONCH 已删：改用 PLUG 之后它只赋值不读，是死变量。
 LAST_PLUG=""
 # 通知用：记上一轮的 ENABLED/MODE，用来识别「用户刚手动切换过」。
 # 空串 = 首轮，不判定（首轮本来也不发通知）。
@@ -49,6 +50,9 @@ LAST_MODE=""
 MANUAL_TICK=0
 BOOT_TICKS=0
 SLEEP_PID=""
+# watch 的唤醒计数（.wake 里的值）。记录上一轮看到的数值，
+# 用来判断"这一轮里有没有发生过插拔边沿"——见主循环开头与通知门控。
+WAKE_SEEN=0
 
 # 连续多少个 tick 都在"明显充电"才认为驱动状态真丢了。
 # 80% 附近掉一格再补电是驱动的正常行为，不能一充就补写。
@@ -94,12 +98,14 @@ nap() {
   # 光看 pid 有可能撞上被系统复用的无关进程，杀掉就是事故。
   # 用 echo 内建写文件，不 fork（这脚本很在意每轮的 fork 数）。
   echo "$$ $SLEEP_PID" > "$DATA_DIR/.sleep_pid" 2>/dev/null
-  # 封住唤醒丢失的最后一段窗口：主循环收尾查 .wake 与这里写 .sleep_pid 之间，
+  # 封住唤醒丢失的最后一段窗口：主循环收尾读 .wake 与这里写 .sleep_pid 之间，
   # 如果正好插拔一次，watch 读到的是上一轮留下的 "$$ 0"（表示不在 nap）→ 它不杀 sleep，
-  # 只落一个 .wake。于是这一轮照样睡满 IV，.wake 要等到下一轮开头才被看到 ——
+  # 只把 .wake 计数 +1。于是这一轮照样睡满 IV，要等到下一轮开头才被看到 ——
   # 旁路中 IV 是 30s，用户看到的就是「插了电没反应」。
-  # 写完之后再查一次，有标志就自己把 sleep 杀掉，nap 立刻返回、马上重跑一轮。
-  if [ -f "$DATA_DIR/.wake" ]; then
+  # 写完之后再比一次计数，变了就自己把 sleep 杀掉，nap 立刻返回、马上重跑一轮。
+  _wnow=0
+  read -r _wnow 2>/dev/null < "$DATA_DIR/.wake"
+  if [ "$_wnow" != "$WAKE_SEEN" ]; then
     kill "$SLEEP_PID" 2>/dev/null
   fi
   wait "$SLEEP_PID" 2>/dev/null
@@ -290,8 +296,18 @@ next_interval() {
 }
 
 while true; do
-  # watch 在插拔时落的待唤醒标志：这里读到就清掉，本轮照常跑（状态已是最新）
-  [ -f "$DATA_DIR/.wake" ] && rm -f "$DATA_DIR/.wake" 2>/dev/null
+  # watch 在插拔时累加的唤醒计数：这里读到就记下来，本轮照常跑（状态已是最新）。
+  # 用计数而不是布尔标志：一个 tick 内可能有多个边沿，布尔只能表达"有过"。
+  WAKE_NOW=0
+  read -r WAKE_NOW 2>/dev/null < "$DATA_DIR/.wake"
+  case "$WAKE_NOW" in ''|*[!0-9]*) WAKE_NOW=0 ;; esac
+  # 本轮相比上一轮多出来的边沿数。>0 表示"这轮里有插拔发生过"，
+  # 即使本轮采样看到的前后状态相同（拔了又插）也能据此判定该发通知。
+  WAKE_DELTA=0
+  if [ "$WAKE_NOW" -gt "$WAKE_SEEN" ] 2>/dev/null; then
+    WAKE_DELTA=$((WAKE_NOW - WAKE_SEEN))
+  fi
+  WAKE_SEEN=$WAKE_NOW
 
   # KernelSU 里"禁用"模块不会跑 uninstall.sh，只能靠这里自己退出并放开充电
   if [ -f "$MODDIR/disable" ]; then
@@ -355,10 +371,16 @@ while true; do
 
   PLUG_NEW=0        # 本轮是「刚插上电」
   PLUG_NOTIFIED=0   # 本轮已经发过通知了（充满那条）
-  FIRST=1           # 首轮（LAST_ONCH 还是空）：只记状态，不说话
-  if [ "$NOTIFY" = "1" ] && [ -n "$LAST_ONCH" ] && [ "$MANUAL_TICK" != "1" ]; then
+  FIRST=1           # 首轮（LAST_PLUG 还是空）：只记状态，不说话
+  # 插电沿用物理口判据 PLUG，不用 ONCH（v1.8.4 修复轮）：
+  # on_charger() 末尾有 STATUS 兜底，刚拔电那几十秒电池状态字还是 Charging，
+  # 于是 ONCH 一直是 1。用户拔了马上插（「短时间内插拔」），ONCH 1→1 没有跳变，
+  # PLUG_NEW 不成立 → 通知不发；而撤通知那边上一轮已经改用 PLUG，
+  # 表现就是「旧的撤掉了、新的不来」，用户感觉"不灵敏"。
+  # LAST_PLUG 为空是开机首轮，只初始化不弹（防开机误报），与原来语义一致。
+  if [ "$NOTIFY" = "1" ] && [ -n "$LAST_PLUG" ] && [ "$MANUAL_TICK" != "1" ]; then
     FIRST=0
-    if [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$ONCH" = "1" ]; then
+    if [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$PLUG" = "1" ]; then
       # 满电通常还在充（BP=0），给「立即旁路」按钮；已经在旁路时给「恢复正常充电」。
       # 用户 2026-12-05 批准：满电也挂按钮，这是最典型的"该停没停"场景。
       if [ "$BP" = "1" ]; then
@@ -367,8 +389,16 @@ while true; do
         push_ui "已充满" on
       fi
       PLUG_NOTIFIED=1
-    elif [ "$ONCH" = "1" ] && [ "$LAST_ONCH" = "0" ] && [ "$_full" != "1" ]; then
+    elif [ "$PLUG" = "1" ] && [ "$_full" != "1" ] \
+         && { [ "$LAST_PLUG" = "0" ] || [ "$WAKE_DELTA" -gt 0 ]; }; then
       # 刚插上电、没充满：先只记一笔，文案等本轮裁决执行完再发。
+      #
+      # 两个条件任一成立都算「刚插上」：
+      #   ① LAST_PLUG=0 —— 上一轮采样看到没插，这一轮插着，正常上升沿。
+      #   ② WAKE_DELTA>0 —— 这轮里有插拔边沿发生过，但采样没看见。
+      # ② 是为「短时间内插拔」补的：daemon 一轮几十秒，用户拔了立刻插，
+      # 前后两次采样都是 PLUG=1，光靠 ① 永远发现不了，表现就是"通知不来"。
+      # watch 每 0.5 秒采样一次并把边沿累加进 .wake，所以它看得见，用它兜住。
       PLUG_NEW=1
     fi
   fi
@@ -389,7 +419,6 @@ while true; do
     logi "拔电 → 撤掉本模块通知"
   fi
   LAST_PLUG=$PLUG
-  LAST_ONCH=$ONCH
   LAST_FULL=$_full
 
   # 功能关闭 / 强制充电：必须保证停充位是松开的。
@@ -540,11 +569,15 @@ while true; do
     [ -n "$(tile_keep_pids)" ] || tile_keep_start
   fi
   next_interval
-  # nap 期间如果又插拔过一次，立刻再跑一轮（本轮读的状态已经过期）。
-  # 正常路径下 watch 的 kill 会直接唤醒 daemon，这个标志在开头就被清掉了；
-  # 只有"watch 杀 sleep 时 daemon 正在跑一轮"这种竞态才会落到这里。
-  if [ -f "$DATA_DIR/.wake" ]; then
-    rm -f "$DATA_DIR/.wake" 2>/dev/null
+  # 本轮跑的过程中如果又插拔过，立刻再跑一轮（本轮读的状态已经过期）。
+  # 正常路径下 watch 的 kill 会直接唤醒 daemon；只有"watch 杀 sleep 时 daemon
+  # 正在跑一轮"这种竞态才会落到这里。
+  # 比的是计数而不是文件存在性：计数只增不减，不需要 rm，也就不会出现
+  # "读和删之间又插一次、那次边沿被删掉"的窗口。
+  _wtail=0
+  read -r _wtail 2>/dev/null < "$DATA_DIR/.wake"
+  case "$_wtail" in ''|*[!0-9]*) _wtail=0 ;; esac
+  if [ "$_wtail" != "$WAKE_SEEN" ]; then
     logi "wake flag set during tick → immediate re-run"
     continue
   fi
