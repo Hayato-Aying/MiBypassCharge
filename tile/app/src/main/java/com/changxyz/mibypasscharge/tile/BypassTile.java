@@ -82,8 +82,13 @@ public class BypassTile extends TileService {
         // 一个都查不到且静默返回空（2026-12-05 在 bg-tile-keep.sh 上踩过同款坑，
         // 那边改成扫 /proc 才修好保活失效）。这里用同样的写法，免得磁贴这边
         // 悄悄钉不上、被冻结后又"点了没反应"。
+        //
+        // 绝不能用 `tr '\0' '\n' < $d/cmdline | head -1` 取首行：
+        // 扫描途中随时有进程退出，toybox tr 的 read() 拿到 ESRCH 后不退出、
+        // 原地死循环重试，把整个核吃满（2026-12-05 真机实测 PID 14979 占 100%、
+        // 82 分钟、累计 15 亿次 read 全失败）。shell 内建 read 遇同样情况立即返回。
         new Thread(() -> su("for d in /proc/[0-9]*; do "
-                + "c=$(tr '\\0' '\\n' < \"$d/cmdline\" 2>/dev/null | head -1); "
+                + "c=; read -r c 2>/dev/null < \"$d/cmdline\"; "
                 + "case \"$c\" in " + getPackageName() + "|" + getPackageName() + ":*) "
                 + "echo -900 > \"$d/oom_score_adj\" 2>/dev/null ;; esac; done"),
                 "tile-pin").start();

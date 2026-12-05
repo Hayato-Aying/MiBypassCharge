@@ -49,7 +49,13 @@ pin() {
   # 改成扫 /proc/<pid>/cmdline 前缀匹配，和 bg-daemon.sh 里认进程的写法一致。
   for _p in /proc/[0-9]*; do
     _pid=${_p#/proc/}
-    _cl=$(tr '\0' '\n' < "$_p/cmdline" 2>/dev/null | head -1)
+    # 用 shell 内建 read，不用 `tr '\0' '\n' | head -1` 管道：
+    # 目标进程在读取途中退出时，toybox tr 的 read() 返回 ESRCH 却不退出，
+    # 会死循环空转吃满一个核（2026-12-05 真机实测 PID 14979/21616 各 100%，
+    # 一秒 4087 次 read 全部失败，累计 syscr 超 15 亿）。
+    # 内建 read 遇同样情况立即返回非 0，不 fork、不挂住。
+    _cl=""
+    read -r _cl 2>/dev/null < "$_p/cmdline"
     case "$_cl" in
       "$PKG"|"$PKG":*) ;;
       *) continue ;;

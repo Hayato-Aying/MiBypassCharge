@@ -393,7 +393,9 @@ daemon_alive() {
   _d=$(cat "$DATA_DIR/daemon.pid" 2>/dev/null)
   [ -n "$_d" ] || return 1
   [ -r "/proc/$_d/cmdline" ] || return 1
-  case "$(tr '\0' ' ' < "/proc/$_d/cmdline" 2>/dev/null)" in
+  _dc=""
+  read -r _dc 2>/dev/null < "/proc/$_d/cmdline"
+  case "$_dc" in
     *bg-daemon.sh*) return 0 ;;
   esac
   return 1
@@ -650,7 +652,9 @@ cg_escape() {
 tile_keep_pids() {
   for p in $(pgrep -f "bg-tile-keep[.]sh" 2>/dev/null); do
     [ -r "/proc/$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
+    _kc=""
+    read -r _kc 2>/dev/null < "/proc/$p/cmdline"
+    case "$_kc" in
       *bg-tile-keep.sh*) echo "$p" ;;
     esac
   done

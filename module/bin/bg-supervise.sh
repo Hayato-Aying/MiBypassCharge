@@ -13,7 +13,9 @@ mkdir -p "$DATA_DIR" 2>/dev/null
 _is_running() {
   [ -n "$1" ] || return 1
   [ -r "/proc/$1/cmdline" ] || return 1
-  case "$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)" in
+  _sc=""
+  read -r _sc 2>/dev/null < "/proc/$1/cmdline"
+  case "$_sc" in
     *bg-supervise.sh*) return 0 ;;
   esac
   return 1

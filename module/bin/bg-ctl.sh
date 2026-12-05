@@ -51,7 +51,9 @@ wake_daemon() {
     ''|*[!0-9]*) return 0 ;;
   esac
   [ -r "/proc/$_dp/cmdline" ] || return 0
-  case "$(tr '\0' ' ' < "/proc/$_dp/cmdline" 2>/dev/null)" in
+  _wc=""
+  read -r _wc 2>/dev/null < "/proc/$_dp/cmdline"
+  case "$_wc" in
     *bg-daemon.sh*) ;;
     *) return 0 ;;
   esac
@@ -129,7 +131,9 @@ reconcile() {
 supervise_pids() {
   for p in $(pgrep -f "bg-supervise[.]sh" 2>/dev/null); do
     [ -r "/proc/$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
+    _cc=""
+    read -r _cc 2>/dev/null < "/proc/$p/cmdline"
+    case "$_cc" in
       *bg-supervise.sh*) echo "$p" ;;
     esac
   done
@@ -138,7 +142,9 @@ supervise_pids() {
 daemon_pids() {
   for p in $(pgrep -f "bg-daemon[.]sh" 2>/dev/null); do
     [ -r "/proc/$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
+    _cc=""
+    read -r _cc 2>/dev/null < "/proc/$p/cmdline"
+    case "$_cc" in
       *bg-daemon.sh*) echo "$p" ;;
     esac
   done
@@ -197,7 +203,9 @@ watch_start() {
 watch_pids() {
   for p in $(pgrep -f "bg-watch[.]sh" 2>/dev/null); do
     [ -r "/proc/$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
+    _cc=""
+    read -r _cc 2>/dev/null < "/proc/$p/cmdline"
+    case "$_cc" in
       *bg-watch.sh*) echo "$p" ;;
     esac
   done
@@ -472,10 +480,13 @@ case "$cmd" in
     case "$SPD" in
       ''|*[!0-9]*) : ;;
       *)
-        [ -r "/proc/$SPD/cmdline" ] && \
-        case "$(tr '\0' ' ' < "/proc/$SPD/cmdline" 2>/dev/null)" in
-          *bg-supervise.sh*) alive=1 ;;
-        esac
+        if [ -r "/proc/$SPD/cmdline" ]; then
+          _sc=""
+          read -r _sc 2>/dev/null < "/proc/$SPD/cmdline"
+          case "$_sc" in
+            *bg-supervise.sh*) alive=1 ;;
+          esac
+        fi
         ;;
     esac
     if [ "$alive" = "1" ]; then
