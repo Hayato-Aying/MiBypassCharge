@@ -57,7 +57,7 @@
     <div class="row">
       <div class="rowtext">
         <div class="k">旁路供电</div>
-        <div class="d" id="swDesc">开：到设定电量停充；关：不干预</div>
+        <div class="d" id="swDesc">开：到设定电量开旁充；关：不干预</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="enabled" checked>
@@ -69,12 +69,12 @@
   <section class="card">
     <div class="row">
       <div class="rowtext">
-        <div class="k">充到多少停</div>
-        <div class="d">充到该电量就停充</div>
+        <div class="k">充到多少开旁充</div>
+        <div class="d">充到该电量就开启旁充</div>
       </div>
       <div class="stepper">
         <button class="step" id="thMinus" type="button">−</button>
-        <b class="thwrap"><input id="thNum" class="thnum" type="number" min="40" max="100" step="1" value="80" inputmode="numeric"><i>%</i></b>
+        <b class="thwrap"><input id="thNum" class="thnum" type="number" min="20" max="100" step="1" value="80" inputmode="numeric"><i>%</i></b>
         <button class="step" id="thPlus" type="button">+</button>
       </div>
     </div>
@@ -85,7 +85,7 @@
       <button class="btn primary" id="btnToggle">立即旁充</button>
       <button class="btn ghost" id="btnAuto">按阈值自动</button>
     </div>
-    <p class="hint" id="btnHint"><b>总开关</b>关掉＝全部正常充电。开启后：<br>· <b>按阈值自动</b>：到停止值停充并转旁路；再点＝关闭。<br>· <b>立即旁充</b>：没到停止值时点它＝当场停充；再点「恢复」＝退回按阈值自动。<br>· 已到停止值时点「恢复正常」＝两个都关，一直正常充。</p>
+    <p class="hint" id="btnHint"><b>总开关</b>关掉＝全部正常充电。开启后：<br>· <b>按阈值自动</b>：到设定电量开启旁充；再点＝关闭。<br>· <b>立即旁充</b>：没到设定值时点它＝当场开旁充；再点「恢复」＝退回按阈值自动。<br>· 已到设定值时点「恢复正常」＝两个都关，一直正常充。</p>
   </section>
 
   <section class="card info">
@@ -136,7 +136,7 @@
 
 <script>
 /* 旁路供电 WebUI（单文件，无外链脚本，避免 WebView 缓存旧代码） */
-window.__BG_VER__ = "1.8.3";
+window.__BG_VER__ = "1.8.4";
 (function () {
   'use strict';
 
@@ -267,7 +267,7 @@ window.__BG_VER__ = "1.8.3";
       pill = '旁路中';
       color = '#3b82f6';
     } else if (bpFlag && charging) {
-      st = '补电中 · 到点自动停';
+      st = '补电中 · 到点开旁充';
       pill = '补电中';
       color = '#30d158';
     } else if (charging) {
@@ -315,7 +315,7 @@ window.__BG_VER__ = "1.8.3";
     /* 名字只表示"策略"，另外把"此刻是不是正在停充"说清楚，
        否则 auto 到阈值停充时，界面看上去像"手动旁路开着"（注意保持） */
     var modeName = { auto: '按阈值自动', force_on: '立即旁充', force_off: '已关闭' }[mode] || '按阈值自动';
-    if (mode === 'auto' && bp) modeName = '按阈值自动 · 正在停充';
+    if (mode === 'auto' && bp) modeName = '按阈值自动 · 旁充中';
     $('modeText').textContent = modeName;
     $('chargerText').textContent = plugged ? '已插电' : '未插电';
 
@@ -342,8 +342,8 @@ window.__BG_VER__ = "1.8.3";
     $('thMinus').disabled = !en;
     $('thPlus').disabled = !en;
     $('swDesc').textContent = en
-      ? '开：充到设定电量就停；关：完全不管，正常充电'
-      : '已关闭：不会停充，插多少充多少';
+      ? '开：充到设定电量就开旁充；关：完全不管，正常充电'
+      : '已关闭：不开旁充，插多少充多少';
 
     $('nodeText').textContent = ((state.BACKEND || conf.BACKEND) === 'input_suspend')
       ? 'input_suspend（断充）' : 'smart_chg（官方位）';
@@ -656,7 +656,7 @@ window.__BG_VER__ = "1.8.3";
     var numBox = $('thNum');
 
     function applyThreshold(v) {
-      v = Math.max(40, Math.min(100, parseInt(v, 10) || 80));
+      v = Math.max(20, Math.min(100, parseInt(v, 10) || 80));
       numBox.value = v;               /* 立即跟手 */
       pendingConf.THRESHOLD_ON = String(v);
       nextFrame(function () {

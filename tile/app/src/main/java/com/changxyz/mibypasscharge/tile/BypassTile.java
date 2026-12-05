@@ -77,8 +77,15 @@ public class BypassTile extends TileService {
         // 的那一下就丢了 —— 用户看到的就是「点了没反应，尤其 App 没在后台时」。
         // 进程一起来就把自己钉成 -900（等同常驻应用），系统不再当缓存进程冻。
         // 单独开线程：su 没应答时最多卡 6 秒，绝不能挡住点击（io 是点击用的）。
-        new Thread(() -> su("for p in $(pidof " + getPackageName()
-                + "); do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done"),
+        //
+        // 不用 pidof：它只按 /proc/<pid>/comm 精确匹配主进程名，进程名带后缀时
+        // 一个都查不到且静默返回空（2026-12-05 在 bg-tile-keep.sh 上踩过同款坑，
+        // 那边改成扫 /proc 才修好保活失效）。这里用同样的写法，免得磁贴这边
+        // 悄悄钉不上、被冻结后又"点了没反应"。
+        new Thread(() -> su("for d in /proc/[0-9]*; do "
+                + "c=$(tr '\\0' '\\n' < \"$d/cmdline\" 2>/dev/null | head -1); "
+                + "case \"$c\" in " + getPackageName() + "|" + getPackageName() + ":*) "
+                + "echo -900 > \"$d/oom_score_adj\" 2>/dev/null ;; esac; done"),
                 "tile-pin").start();
     }
 
@@ -286,7 +293,7 @@ public class BypassTile extends TileService {
         if (isBypassing(st)) {
             t.setState(Tile.STATE_ACTIVE);
             t.setLabel(LABEL);
-            String src = "force_on".equals(mode) ? "立即旁充" : "阈值 " + lv + "% 已停";
+            String src = "force_on".equals(mode) ? "立即旁充" : "阈值 " + lv + "% · 旁充中";
             setSubtitle(t, src + (plugged ? "" : " · 未插电") + tail);
         } else if ("force_off".equals(mode)) {
             t.setState(Tile.STATE_INACTIVE);
@@ -295,7 +302,7 @@ public class BypassTile extends TileService {
         } else {
             t.setState(Tile.STATE_INACTIVE);
             t.setLabel(LABEL);
-            setSubtitle(t, "按阈值自动 · 到 " + lv + "% 停" + tail);
+            setSubtitle(t, "按阈值自动 · 到 " + lv + "% 开旁充" + tail);
         }
         t.updateTile();
     }

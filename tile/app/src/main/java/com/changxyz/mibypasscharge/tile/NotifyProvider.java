@@ -28,6 +28,14 @@ import android.util.Log;
  *                --method notify --arg "已到阈值 65%，转旁路充电"
  *   content call --uri content://com.changxyz.mibypasscharge.tile.notify --method cancel
  *
+ * v1.8.4 起多两个 method 用来给通知挂切换按钮（按钮语义见 NotifyReceiver.EXTRA_ACT）：
+ *   --method notify_on   通知带「立即旁路」按钮（当前在充电时用）
+ *   --method notify_off  通知带「恢复正常充电」按钮（当前已停充时用）
+ * 为什么用 method 而不是 --extra 传按钮类型：method 是个裸标识符，不用过一遍
+ * shell 引号和 Bundle 类型前缀（`--extra act:s:on` 在本机 toybox 上还得试），
+ * 少一层可怀疑的地方；而且老版本 App 不认识新 method 会直接当 notify 处理，
+ * 降级行为自然（旧包发的通知就是没按钮，不会报错）。
+ *
  * 返回的 Bundle 里带 ok=true/false，守护进程可以据此判断要不要回落 shell 通道。
  */
 public class NotifyProvider extends ContentProvider {
@@ -85,6 +93,16 @@ public class NotifyProvider extends ContentProvider {
                 String text = arg;
                 if (text == null && extras != null) text = extras.getString("text");
                 i.putExtra(NotifyReceiver.EXTRA_TEXT, text);
+                // 按钮类型只认这两个后缀，其它一律当"不带按钮"
+                if ("notify_on".equals(method)) {
+                    i.putExtra(NotifyReceiver.EXTRA_ACT, "on");
+                } else if ("notify_off".equals(method)) {
+                    i.putExtra(NotifyReceiver.EXTRA_ACT, "cancel");
+                } else if (extras != null) {
+                    // 也给 --extra 留一条口子，方便排障时手动指定
+                    String act = extras.getString("act");
+                    if (act != null) i.putExtra(NotifyReceiver.EXTRA_ACT, act);
+                }
             }
             // 这里无条件回 ok=true —— 和 v1.8.3 发布版 APK 的行为保持一致。
             // 曾经改成「按 NotifyReceiver 的真实结果回 ok」，结果反而更差：

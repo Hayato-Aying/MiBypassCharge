@@ -459,8 +459,21 @@ notify_via_app() {
   #
   # 成败如实返回给 notify()：输出里带 ok=true 才算发成功，否则回落 shell 通道。
   # 实测连 am force-stop 之后都能一次成功（冷启动 + post 通知 + 返回 ok=true）。
-  case "$(content call --uri "content://$NOTIFY_PKG.notify" --method notify \
-            --arg "$1" 2>&1)" in
+  #
+  # 第二个参数是通知切换按钮的类型（v1.8.4 起）：
+  #   on  → method notify_on，按钮「立即旁路」（当前在充电时用）
+  #   off → method notify_off，按钮「恢复正常充电」（当前已停充时用）
+  #   其它/空 → method notify，不带按钮
+  # 用 method 而不是 --extra 传类型，理由见 NotifyProvider 的注释。
+  case "$2" in
+    on)  _nmeth=notify_on ;;
+    off) _nmeth=notify_off ;;
+    *)   _nmeth=notify ;;
+  esac
+  # 失败原因要能被上层记进日志：写进全局 _NVR，别用命令替换接（那会再 fork 一次）。
+  _NVR=$(content call --uri "content://$NOTIFY_PKG.notify" --method "$_nmeth" \
+           --arg "$1" 2>&1)
+  case "$_NVR" in
     *ok=true*) return 0 ;;
   esac
   return 1
@@ -498,15 +511,43 @@ notify() {
   # App 装了就直接走 provider：content call 会冷启动进程，不要求进程已经活着，
   # 所以这里不需要先看 pidof。发不成功（没装 / 旧版 App 没有 provider / 被拒）
   # 一律落 shell 通道兜底 —— 通知发不出去比"图标丑一点"严重得多。
-  if tile_installed && notify_via_app "$1"; then
-    return 0
+  #
+  # $2 = 切换按钮类型（on/off/空），只有 App 通道支持；
+  # shell 通道的 cmd notification post 没法挂按钮，兜底时自然就没有按钮。
+  #
+  # v1.8.4 补：provider 是间歇性失败（实测手动调用 100% ok，但守护链偶发回落），
+  # 而原实现失败即静默降级 —— 用户看到的就是"插拔几次后通知变成 shell 的、没按钮"，
+  # 且日志里一个字都没有，无从定位。现在两件事：
+  #   ①失败先重试一次（provider 冷启动/刚被 force-stop 时偶发超时，重试基本能过）；
+  #   ②仍然失败才落 shell 通道，并把真实报错写进日志。
+  if tile_installed; then
+    if notify_via_app "$1" "$2"; then
+      return 0
+    fi
+    # $_NVR 为空是重要信号，不要让它显示成一对空括号：
+    # content 一点输出都没有就返回，通常意味着 App 进程被 freezer 冻住、
+    # Binder 调用卡到超时（实测 oom 从 -900 掉回 905 时就是这个现象，
+    # 根因是 bg-tile-keep.sh 的 pidof 认不到进程、保活失效）。
+    _why=$_NVR
+    [ -n "$_why" ] || _why="content 无输出（App 可能被冻结）"
+    logi "notify: App 通道失败 retry ($_why)"
+    if notify_via_app "$1" "$2"; then
+      logi "notify: App 通道重试成功"
+      return 0
+    fi
+    _why2=$_NVR
+    [ -n "$_why2" ] || _why2="content 无输出（App 可能被冻结）"
+    logi "notify: App 通道两次都失败，回落 shell（本条无按钮）($_why2)"
+  else
+    logi "notify: 磁贴 App 未安装，直接走 shell 通道（无按钮）"
   fi
   notify_shell "$1"
 }
 
 # 没有壳 App 了，这里只做"纯文本通知"。NOTIFY 门控在 notify() 里做，这里不重复判。
+# $2 = 切换按钮类型（on/off/空），透传给 notify()。
 push_ui() {
-  notify "$1"
+  notify "$1" "$2"
 }
 
 hide_ui() {

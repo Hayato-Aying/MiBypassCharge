@@ -359,7 +359,13 @@ while true; do
   if [ "$NOTIFY" = "1" ] && [ -n "$LAST_ONCH" ] && [ "$MANUAL_TICK" != "1" ]; then
     FIRST=0
     if [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$ONCH" = "1" ]; then
-      push_ui "已充满"
+      # 满电通常还在充（BP=0），给「立即旁路」按钮；已经在旁路时给「恢复正常充电」。
+      # 用户 2026-12-05 批准：满电也挂按钮，这是最典型的"该停没停"场景。
+      if [ "$BP" = "1" ]; then
+        push_ui "已充满" off
+      else
+        push_ui "已充满" on
+      fi
       PLUG_NOTIFIED=1
     elif [ "$ONCH" = "1" ] && [ "$LAST_ONCH" = "0" ] && [ "$_full" != "1" ]; then
       # 刚插上电、没充满：先只记一笔，文案等本轮裁决执行完再发。
@@ -489,6 +495,12 @@ while true; do
   #   · 其它插电 →「正在充电」
   #   · 兜底断充（input_suspend）：不发（它不是旁路，那条通知用户要求删掉）
   #   · 拔电 / 手动切换 / reassert / 守护启停：一律安静
+  #
+  # 每个 push_ui 的第二个参数是通知按钮（v1.8.4，用户 2026-12-05 定稿）：
+  #   统一规则「按钮永远表示切到当前没做的那个动作」——
+  #   当前在充电 → 按钮「立即旁路」(on)；当前已停充 → 按钮「恢复正常充电」(off)。
+  #   所以「正在阈值充电」不需要特殊设计：它本质就是"在充电"，按钮同样是「立即旁路」。
+  #   「已充满」也给「立即旁路」：满电还挂着充电是最典型的"该停没停"。
   if [ "$NOTIFY" = "1" ] && [ "$PLUG_NOTIFIED" != "1" ] && [ "$FIRST" != "1" ] \
      && [ "$MANUAL_TICK" != "1" ]; then
     if [ "$ACT" = "3" ]; then
@@ -498,13 +510,13 @@ while true; do
       # 用户 2026-11-29「优化1」明确要求这条发「正在旁路充电」，不是「已到阈值」。
       # 必须排在 ACT=1 之前：插电即过阈值时 ACT=1 与 PLUG_NEW=1 同时成立，
       # 排在后面会被前一个分支抢走（这正是回归的原因）。
-      push_ui "正在旁路充电"
+      push_ui "正在旁路充电" off
     elif [ "$ACT" = "1" ] && [ "$MODE" = "auto" ]; then
-      push_ui "已到阈值 ${LEVEL}%，转旁路充电"
+      push_ui "已到阈值 ${LEVEL}%，转旁路充电" off
     elif [ "$PLUG_NEW" = "1" ] && [ "$ENABLED" = "1" ] && [ "$MODE" = "auto" ]; then
-      push_ui "正在阈值充电"
+      push_ui "正在阈值充电" on
     elif [ "$PLUG_NEW" = "1" ]; then
-      push_ui "正在充电"
+      push_ui "正在充电" on
     fi
   fi
 

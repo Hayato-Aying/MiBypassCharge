@@ -41,13 +41,24 @@ esac
 unset _cg _l _mypid _rest
 
 pin() {
-  for p in $(pidof "$PKG" 2>/dev/null); do
-    [ -d "/proc/$p" ] || continue
-    _a=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)
-    [ "$_a" = "-900" ] || echo -900 > "/proc/$p/oom_score_adj" 2>/dev/null
+  # 为什么不用 pidof：`pidof <pkg>` 只按 /proc/<pid>/comm 精确匹配主进程名，
+  # App 被杀后由 AMS 重新拉起时 comm 可能带后缀，pidof 就一个都查不到 ——
+  # 于是保活静默失效，oom 从 -900 掉回 905、进程被 freezer 冻住，
+  # content call 随即失败（实测 bypass.log 留下「App 通道失败 retry ()」，
+  # 括号里是空的，因为 content 那侧压根没返回）。
+  # 改成扫 /proc/<pid>/cmdline 前缀匹配，和 bg-daemon.sh 里认进程的写法一致。
+  for _p in /proc/[0-9]*; do
+    _pid=${_p#/proc/}
+    _cl=$(tr '\0' '\n' < "$_p/cmdline" 2>/dev/null | head -1)
+    case "$_cl" in
+      "$PKG"|"$PKG":*) ;;
+      *) continue ;;
+    esac
+    _a=$(cat "$_p/oom_score_adj" 2>/dev/null)
+    [ "$_a" = "-900" ] || echo -900 > "$_p/oom_score_adj" 2>/dev/null
     # 通配到 apps/ 和 system/ 两层：HyperOS 不同版本把 App 放在哪一层不完全固定，
     # 只扫 apps/ 时若进程其实挂在 system/uid_*/ 下，解冻会静默漏掉。
-    for f in /sys/fs/cgroup/*/uid_*/pid_"$p"/cgroup.freeze; do
+    for f in /sys/fs/cgroup/*/uid_*/pid_"$_pid"/cgroup.freeze; do
       [ -f "$f" ] || continue
       [ "$(cat "$f" 2>/dev/null)" = "1" ] && echo 0 > "$f" 2>/dev/null
     done
@@ -79,6 +90,7 @@ watch_alive() {
   return 1
 }
 
+KEEP_TICK=0
 while :; do
   _en=$(sed -n 's/^ENABLED=//p' "$DATA/config.conf" 2>/dev/null | head -1)
   if [ "$_en" = "1" ]; then
@@ -87,15 +99,24 @@ while :; do
     # 2026-12-03 22:45 系统清理把 bg-supervise 一起带走，它没人拉，
     # 整条链从此静默 17 小时（插着电、满电，却一条通知都没有）。
     # tile-keep 是链上唯一不依赖 daemon 的常驻进程，由它兼管 supervise 存活。
-    sup_alive || {
-      echo "$(date '+%m-%d %H:%M:%S') tile-keep: supervisor 不在，重新拉起整链" >> "$DATA/bypass.log" 2>/dev/null
-      MODDIR="$MODDIR" setsid sh "$MODDIR/bin/bg-supervise.sh" >/dev/null 2>&1 < /dev/null &
-    }
-    # supervise 只管 daemon，watch 得自己看住（它有自己的 .watch.lock 单实例保护）。
-    watch_alive || {
-      echo "$(date '+%m-%d %H:%M:%S') tile-keep: bg-watch 不在，重新拉起" >> "$DATA/bypass.log" 2>/dev/null
-      MODDIR="$MODDIR" setsid sh "$MODDIR/bin/bg-watch.sh" >/dev/null 2>&1 < /dev/null &
-    }
+    # sup_alive/watch_alive 各是一次 pgrep -f（要扫全部 /proc），比 pin 贵得多，
+    # 所以只在每 4 轮（约 20 秒）做一次，pin 仍然每 5 秒做 —— 见下面 KEEP_TICK。
+    if [ $((KEEP_TICK % 4)) -eq 0 ]; then
+      sup_alive || {
+        echo "$(date '+%m-%d %H:%M:%S') tile-keep: supervisor 不在，重新拉起整链" >> "$DATA/bypass.log" 2>/dev/null
+        MODDIR="$MODDIR" setsid sh "$MODDIR/bin/bg-supervise.sh" >/dev/null 2>&1 < /dev/null &
+      }
+      # supervise 只管 daemon，watch 得自己看住（它有自己的 .watch.lock 单实例保护）。
+      watch_alive || {
+        echo "$(date '+%m-%d %H:%M:%S') tile-keep: bg-watch 不在，重新拉起" >> "$DATA/bypass.log" 2>/dev/null
+        MODDIR="$MODDIR" setsid sh "$MODDIR/bin/bg-watch.sh" >/dev/null 2>&1 < /dev/null &
+      }
+    fi
   fi
-  sleep 20
+  KEEP_TICK=$((KEEP_TICK + 1))
+  # 5 秒一轮（原 20 秒）：用户 2026-12-05 报「反复插拔后不通知，需要缓一缓」，
+  # 根因是 App 被 freezer 冻住后，最多要等一整轮 20 秒才被解冻+重新钉 oom，
+  # 这段时间里 content call 直接失败。pin 只是一次 /proc 扫描 + 读几个小文件，
+  # 5 秒一次的开销远小于一次失败通知的代价。
+  sleep 5
 done

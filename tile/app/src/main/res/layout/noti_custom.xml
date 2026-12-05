@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知自定义布局（v1.8.4）：把切换按钮放到右侧、和文案同一排。
+     系统默认通知布局的 action 按钮永远在正文下方单独一排，只有自绘 contentView
+     才能做到"一排"（用户 2026-12-05 要求「按钮放在右边与通知一排」）。
+
+     RemoteViews 只认有限控件集合（LinearLayout/TextView/Button/ImageView 等），
+     这里全用 LinearLayout + TextView，最保险。
+
+     文字颜色**不在这里定死**：状态栏通知要白字、悬浮窗要黑字（用户 2026-12-05
+     要求），由 NotifyReceiver 填充时用 setTextColor 分别覆盖。这里的
+     ?android:attr/... 只是没被覆盖时的兜底，让系统按深浅色主题自己解析。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/noti_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="horizontal"
+    android:gravity="center_vertical"
+    android:paddingStart="4dp"
+    android:paddingEnd="10dp"
+    android:paddingTop="7dp"
+    android:paddingBottom="7dp">
+
+    <!-- 最左：App 图标。setCustomContentView 接管整张卡片后，系统不再画
+         左侧小图标，必须自己补 —— 否则用户看到的就是「通知前面的图标没了」。
+         尺寸与左边距按用户目测反复校准（2026-12-05），换算基准约 4dp/mm：
+           图标 22dp → 他说「4.5cm，太小」
+           图标 30dp → 他说「现在 5cm，还是小」
+           图标 36dp → 按 30×6/5 折算到 6cm
+           图标 40dp → 「再大一点点」
+           图标 38dp → 本次「整体小0.5mm」（40 - 0.5×4 = 38dp）
+           左边距 14dp(≈3.5mm) → 8dp(≈2mm) → 本次 4dp（「再往左1mm」）
+         用户给的是屏幕上的物理毫米/厘米，dp 与毫米隔着设备密度，
+         只能按他报的前后两个值做比例折算。 -->
+    <ImageView
+        android:id="@+id/noti_icon"
+        android:layout_width="38dp"
+        android:layout_height="38dp"
+        android:layout_marginEnd="10dp"
+        android:scaleType="fitCenter"
+        android:contentDescription="@null" />
+
+    <!-- 中间：标题 + 正文，占满剩余宽度（weight=1） -->
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/noti_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:textColor="?android:attr/textColorPrimary"
+            android:maxLines="1"
+            android:ellipsize="end" />
+
+        <TextView
+            android:id="@+id/noti_text"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:textSize="13sp"
+            android:textColor="?android:attr/textColorSecondary"
+            android:maxLines="1"
+            android:ellipsize="end" />
+    </LinearLayout>
+
+    <!-- 右边：切换按钮。用 TextView 而不是 Button —— Button 自带主题内边距和
+         最小高度，在通知这种窄高度里容易被撑变形。 -->
+    <TextView
+        android:id="@+id/noti_btn"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="10dp"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="7dp"
+        android:paddingBottom="7dp"
+        android:background="@drawable/noti_btn_bg"
+        android:textColor="#FFFFFFFF"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:maxLines="1"
+        android:gravity="center" />
+</LinearLayout>

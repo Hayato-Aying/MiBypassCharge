@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.changxyz.mibypasscharge.tile"
-    android:versionCode="10830"
-    android:versionName="1.8.3">
+    android:versionCode="10840"
+    android:versionName="1.8.4">
 
     <!-- 充电提醒由本 App 发出（带 App 图标）。Android 13+ 还必须拿到运行时权限，
          模块安装脚本会用 `pm grant` 直接授予，失败时用户可在系统设置里手动开。 -->
@@ -49,25 +49,20 @@
                 android:value="true" />
         </service>
 
-        <!-- 通知入口之一：`am broadcast -n .../.NotifyReceiver`。
-             App 进程在后台时这条路不一定能跑起来，实际优先用下面的 Provider。 -->
-        <receiver
-            android:name=".NotifyReceiver"
-            android:exported="true">
-        </receiver>
-
-        <!-- 通知入口之二：`am start-service -n .../.NotifyService`。
-             App 落到 cached 后系统会拒绝后台启动 Service，只作兜底。 -->
-        <service
-            android:name=".NotifyService"
-            android:exported="true" />
-
-        <!-- 通知入口之三，也是实际稳定可用的一条：content call 的 method notify。
+        <!-- 通知入口之一，也是实际稳定可用的一条：content call 的 method notify。
              provider 调用要同步返回，AMS 必须真把进程拉起来执行，绕过后台启动限制。 -->
         <provider
             android:name=".NotifyProvider"
             android:authorities="com.changxyz.mibypasscharge.tile.notify"
             android:exported="true" />
+
+        <!-- 通知入口之二：只有通知上的切换按钮会用到（PendingIntent 由
+             NotificationManagerService 代发，不受后台广播限制）。
+             不再承担「守护发通知」的职责 —— 那条早已改走上面的 Provider。 -->
+        <receiver
+            android:name=".NotifyReceiver"
+            android:exported="true">
+        </receiver>
 
     </application>
 </manifest>
