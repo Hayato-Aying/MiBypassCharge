@@ -44,34 +44,46 @@ public class NotifyReceiver extends BroadcastReceiver {
         handle(ctx, intent);
     }
 
-    /** 广播和前台服务共用这一套逻辑：后台 App 收不到广播时改走 am start-service。 */
-    public static void handle(Context ctx, Intent intent) {
-        if (ctx == null || intent == null) return;
+    /**
+     * 广播和前台服务共用这一套逻辑：后台 App 收不到广播时改走 am start-service。
+     *
+     * 返回 true 表示已交给系统。注意：不要在这里读回 getActiveNotifications() 做二次校验，
+     * notify() 的投递是异步的（provider 冷启动 / 首次建渠道时尤其慢），刚发完就读活动列表
+     * 常常读不到，于是这里误判成失败 → 守护回落 shell 通道 → 一次事件两条通知
+     * （一条归 App、一条归 com.android.shell），而且 shell 那条在本机撤不干净会越积越多。
+     * 这条误判路径实测比"偶发发不出去"糟糕得多，故不校验。
+     */
+    public static boolean handle(Context ctx, Intent intent) {
+        if (ctx == null || intent == null) return false;
         if (intent.getBooleanExtra(EXTRA_CANCEL, false)) {
             try {
                 NotificationManager nm =
                         (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) nm.cancel(NOTI_ID);
+                if (nm == null) return false;
+                nm.cancel(NOTI_ID);
+                return true;
             } catch (Throwable t) {
                 Log.w(TAG, "cancel failed: " + t);
+                return false;
             }
-            return;
         }
         String text = intent.getStringExtra(EXTRA_TEXT);
         if (text == null) text = intent.getStringExtra("message");
-        if (text == null || text.trim().isEmpty()) return;
+        if (text == null || text.trim().isEmpty()) return false;
         try {
-            post(ctx, text.trim());
+            return post(ctx, text.trim());
         } catch (Throwable t) {
             // 通知发不出去绝不能把广播进程带崩
             Log.w(TAG, "post failed: " + t);
+            return false;
         }
     }
 
-    private static void post(Context ctx, String text) {
+    /** 返回值只表示"没抛异常"，provider 已不再据此判断成败（见 NotifyProvider.call）。 */
+    private static boolean post(Context ctx, String text) {
         NotificationManager nm =
                 (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm == null) return;
+        if (nm == null) return false;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel(
@@ -112,6 +124,7 @@ public class NotifyReceiver extends BroadcastReceiver {
         }
 
         nm.notify(NOTI_ID, b.build());
+        return true;
     }
 
     /** ic_tile 是纯白矢量，正好符合通知小图标的单色要求。 */

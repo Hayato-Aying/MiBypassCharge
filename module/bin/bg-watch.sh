@@ -21,16 +21,19 @@
 #     `read -r line < uevent` 立刻返回第一行 POWER_SUPPLY_NAME=usb 就结束；
 #   · 本机没有 netlink 工具，sysfs 也不支持 inotify。
 #
-# 所以退化成轮询：每 2 秒读一次各充电口的 online，签名变化就唤醒守护。
+# 所以退化成轮询：每 0.5 秒读一次各充电口的 online，签名变化就唤醒守护。
 # 4 个小文件用 shell 内建 read 读，不 fork，开销比常驻 logcat 还低。
-# 换来的是插拔延迟从"最坏 60s"变成"最坏 2s"，且不依赖任何系统日志行为。
+# 换来的是插拔延迟从"最坏 60s"变成"最坏 0.5s"，且不依赖任何系统日志行为。
 
 MODDIR=${MODDIR:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}
 DATA_DIR=${DATA_DIR_OVERRIDE:-/data/adb/MiBypassCharge}
 PS=${SYSFS_ROOT:-}/sys/class/power_supply
 LASTFILE=$DATA_DIR/.plugged
-# 轮询粒度。2 秒是"人感觉不到延迟"和"省电"的折中。
-WATCH_INTERVAL=${WATCH_INTERVAL:-2}
+# 轮询粒度。0.5 秒：拔电沿检测从"平均 0.5s"再压到"平均 0.25s / 最坏 0.5s"，
+# 这是撤通知链路里唯一还能再压的一环（hide_ui 的 content call 冷启动压不动）。
+# 代价只是每秒多醒一次：plug_sig 已写全局 _sig、每轮只 4 次内建 read + 1 个 sleep fork，
+# 开销依然可忽略；插着电时 daemon 持 wakelock、CPU 本来就不进 suspend，不额外费电。
+WATCH_INTERVAL=${WATCH_INTERVAL:-0.5}
 
 mkdir -p "$DATA_DIR" 2>/dev/null
 
@@ -47,6 +50,25 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   mkdir "$LOCK" 2>/dev/null || exit 0
 fi
 echo $$ > "$LOCK/pid" 2>/dev/null
+# 优先级对齐 init 拉起的常驻 root 守护（-1000）。本脚本由 bg-ctl.sh 用 setsid 起，
+# 会继承调用它的 su shell 的 -950，正是小米一键清理优先挑走的那一档（见 bg-supervise.sh）。
+echo -1000 > "/proc/$$/oom_score_adj" 2>/dev/null
+# cgroup 逃生（与 bg-supervise.sh 同款内联版）：oom 分挡得住 LMK，挡不住
+# App 被划掉时的 cgroup.kill 整组连带。本脚本由 bg-ctl 直接 fork，
+# 若 bg-ctl 是 WebUI 拉起的就落在管理器进程组里，必须搬回 v2 根组。
+_cg=
+while IFS= read -r _l; do
+  case "$_l" in 0::*) _cg=${_l#0::} ;; esac
+done < /proc/self/cgroup
+case "$_cg" in
+  */uid_*|*/pid_*)
+    # 用 /proc/self/stat 的真实 pid，不用 $$（子 shell 里 $$ 指向父进程）
+    read -r _mypid _rest 2>/dev/null < /proc/self/stat
+    case "$_mypid" in ''|*[!0-9]*) _mypid=$$ ;; esac
+    echo "$_mypid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+    ;;
+esac
+unset _cg _l _mypid _rest
 # 坑：以前主循环里有 `logcat | while read`，管道会 fork 子 shell，子 shell 继承
 # EXIT trap，它一结束就 rm -rf LOCK，把还活着的父进程的锁删了 → 下一个实例能起来 → 多实例。
 # 而 POSIX 规定 $$ 在子 shell 里与父 shell 相同，所以"锁里的 pid == $$"这种校验拦不住它。
@@ -95,27 +117,31 @@ wake_daemon() {
 # 充电口签名：usb/ac/wireless/dc 四个口的 online 拼起来。
 # 只看 usb/online 会漏掉无线充和部分 PD 走 ac 的机型；
 # 读不到的路径 read 直接返回空串，拼出来仍是稳定签名。
+#
+# 结果写进全局 _sig，不用 echo + 命令替换：$(plug_sig) 每轮要多 fork 一个子 shell，
+# 而本循环是 0.5 秒一轮，这笔 fork 比四次内建 read 本身还贵。
 plug_sig() {
   _pu=""; _pa=""; _pw=""; _pd=""
   read -r _pu 2>/dev/null < "$PS/usb/online"
   read -r _pa 2>/dev/null < "$PS/ac/online"
   read -r _pw 2>/dev/null < "$PS/wireless/online"
   read -r _pd 2>/dev/null < "$PS/dc/online"
-  echo "${_pu:-0}:${_pa:-0}:${_pw:-0}:${_pd:-0}"
+  _sig="${_pu:-0}:${_pa:-0}:${_pw:-0}:${_pd:-0}"
 }
 
 # 首次进来先记下当前状态，不要一启动就"以为刚插上电"
 _last=$(cat "$LASTFILE" 2>/dev/null)
 if [ -z "$_last" ]; then
-  _last=$(plug_sig)
+  plug_sig
+  _last=$_sig
   echo "$_last" > "$LASTFILE" 2>/dev/null
 fi
 
 while true; do
-  _now=$(plug_sig)
-  if [ "$_now" != "$_last" ]; then
-    _last=$_now
-    echo "$_now" > "$LASTFILE" 2>/dev/null
+  plug_sig
+  if [ "$_sig" != "$_last" ]; then
+    _last=$_sig
+    echo "$_last" > "$LASTFILE" 2>/dev/null
     wake_daemon
   fi
   sleep "$WATCH_INTERVAL"

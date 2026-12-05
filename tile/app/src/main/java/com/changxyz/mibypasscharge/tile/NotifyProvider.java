@@ -86,6 +86,12 @@ public class NotifyProvider extends ContentProvider {
                 if (text == null && extras != null) text = extras.getString("text");
                 i.putExtra(NotifyReceiver.EXTRA_TEXT, text);
             }
+            // 这里无条件回 ok=true —— 和 v1.8.3 发布版 APK 的行为保持一致。
+            // 曾经改成「按 NotifyReceiver 的真实结果回 ok」，结果反而更差：
+            // notify() 是异步投递的，冷启动 provider（甚至只是首次建 channel）时
+            // 立刻回读 getActiveNotifications() 常常读不到刚发出去的那条，
+            // 于是误判失败 → 守护回落 shell 通道 → 一次事件两条通知，
+            // 其中一条还挂在 com.android.shell 下，本机又撤不掉（见 bg-lib.sh hide_ui）。
             NotifyReceiver.handle(ctx, i);
             out.putBoolean("ok", true);
         } catch (Throwable t) {

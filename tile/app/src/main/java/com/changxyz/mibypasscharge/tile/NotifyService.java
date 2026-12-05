@@ -26,7 +26,6 @@ public class NotifyService extends Service {
         stopSelf(startId);
         return START_NOT_STICKY;
     }
-
     @Override
     public IBinder onBind(Intent intent) {
         return null;

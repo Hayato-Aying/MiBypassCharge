@@ -18,7 +18,6 @@ MODDIR=${MODDIR:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}
 SYS=${SYSFS_ROOT:-}
 DATA_DIR=${DATA_DIR_OVERRIDE:-/data/adb/MiBypassCharge}
 CONF=$DATA_DIR/config.conf
-STATE=$DATA_DIR/state
 # 磁贴 App 能读到的状态副本。
 # /data/adb 是 0700 root-only，App 根本进不去，所以原来磁贴只能靠起 su 读状态
 # —— 每次拉开控制中心都要 fork 一次 su，慢且依赖 KSU 管理器活着。
@@ -29,20 +28,6 @@ TILE_DIR=/data/data/com.changxyz.mibypasscharge.tile/files
 TILE_DIR_EXT=/storage/emulated/0/Android/data/com.changxyz.mibypasscharge.tile/files
 BPFILE=$DATA_DIR/bp_on
 LOGFILE=$DATA_DIR/bypass.log
-
-# 一次性迁移：旧版本数据目录是 /data/adb/bypass_guard（模块 ID 变更前）。
-# 判断依据是 config.conf 是否存在，而不是目录是否存在——
-# service.sh 会先 mkdir 出新目录，那时目录已存在但里面还是空的。
-# 只复制配置和状态文件，不复制 pid 文件（旧进程已死，复制过去只会误导）。
-# 旧目录保留不删：可回退，且旧模块的 uninstall.sh 还要用。
-OLD_DATA=/data/adb/bypass_guard
-if [ ! -f "$CONF" ] && [ -f "$OLD_DATA/config.conf" ]; then
-  mkdir -p "$DATA_DIR" 2>/dev/null
-  for _f in config.conf state bp_on bypass.log; do
-    [ -e "$OLD_DATA/$_f" ] && cp "$OLD_DATA/$_f" "$DATA_DIR/$_f" 2>/dev/null
-  done
-  rm -f "$OLD_DATA/.watch.lock" 2>/dev/null
-fi
 
 mkdir -p "$DATA_DIR" 2>/dev/null
 
@@ -56,7 +41,6 @@ DEFAULT_CONF='ENABLED=1
 MODE=auto
 THRESHOLD_ON=80
 CHECK_INTERVAL=30
-WATCH=1
 BACKEND=smartchg
 SMART_MODE=3
 FALLBACK=1
@@ -68,10 +52,6 @@ MANUAL_FROM='
 load_conf() {
   . "$CONF" 2>/dev/null
   [ -z "$CHECK_INTERVAL" ] && CHECK_INTERVAL=30
-  # 插拔监听已固定常开（界面上的开关去掉了）：它靠 uevent 阻塞读，不是轮询，
-  # 代价约 0.23% 单核；换来的是插上/拔掉立刻被发现。关掉它就得靠巡检，
-  # 没插电时巡检是 2×CHECK_INTERVAL，最多能拖 60 秒才停充 —— 不值。
-  WATCH=1
   [ -z "$THRESHOLD_ON" ] && THRESHOLD_ON=80
   [ -z "$MODE" ] && MODE=auto
   [ -z "$ENABLED" ] && ENABLED=1
@@ -84,8 +64,11 @@ load_conf() {
   # 原来这里有一条 v1.7.2 的迁移，会把 force_off 强行改回 auto；那样磁贴关掉后
   # 一切回 auto，而 auto 在电量≥阈值时本来就该继续旁路，表现就是"关不掉"。
   # 迁移已删：force_off = 真·恢复充电，充满后由守护自动交回 auto。
-  # 老配置缺新字段时补写回去（否则界面读不到、升级后一直用默认值）
-  if ! grep -q '^WATCH=' "$CONF" 2>/dev/null || ! grep -q '^CHECK_INTERVAL=' "$CONF" 2>/dev/null; then
+  # 老配置缺 CHECK_INTERVAL 时补写回去（否则界面读不到、升级后一直用默认值）。
+  # WATCH 这个键已经删掉了（插拔监听固定常开，没有开关），老配置里可能还留着
+  # 一行 `WATCH=`：source 成多余变量无害，但留着脏，顺手整份重写掉。
+  if ! grep -q '^CHECK_INTERVAL=' "$CONF" 2>/dev/null \
+     || grep -q '^WATCH=' "$CONF" 2>/dev/null; then
     save_conf
   fi
 }
@@ -96,7 +79,6 @@ save_conf() {
     echo "MODE=$MODE"
     echo "THRESHOLD_ON=$THRESHOLD_ON"
     echo "CHECK_INTERVAL=$CHECK_INTERVAL"
-    echo "WATCH=$WATCH"
     echo "BACKEND=$BACKEND"
     echo "SMART_MODE=$SMART_MODE"
     echo "FALLBACK=$FALLBACK"
@@ -434,15 +416,13 @@ print_state() {
   return 0
 }
 
-# 只在「看得见的状态」变化时才写盘。
-# 电流/电压/温度不参与比较：它们一直在抖，每轮都写等于每轮多 fork 一次 date，
-# 而界面读的是 bg-ctl status 的实时值，本来就不依赖这个文件。
+# 状态变化时立刻刷磁贴副本 —— 磁贴要即时反映"旁路开了/关了"，等下一个
+# 定时轮次会慢半分钟。电流/电压/温度不参与比较：它们一直在抖，参与就是每轮都刷。
 STATE_SIG=""
 save_state() {
   _sig="$LEVEL|$STATUS|$BP|$MODE|$ENABLED|$ONCH|$BACKEND"
   [ "$_sig" = "$STATE_SIG" ] && return 0
   STATE_SIG=$_sig
-  print_state ts > "$STATE"
   write_tile_state
 }
 
@@ -536,13 +516,22 @@ hide_ui() {
   if tile_installed; then
     content call --uri "content://$NOTIFY_PKG.notify" --method cancel >/dev/null 2>&1
   fi
-  cmd notification cancel mibypasscharge >/dev/null 2>&1
-  # shell 通道那条在本机撤不掉（cmd notification 没有 cancel 子命令），只能按 key 放进
+  # 这里原本还有一条 `cmd notification cancel mibypasscharge`，已删：
+  # 本机 cmd notification 根本没有 cancel 子命令（Android 16），它 100% 失败，
+  # 纯白花一次 fork —— 拔电清通知本来就在拼毫秒。
+  #
+  # shell 通道那条在本机撤不掉（没有 cancel 子命令），只能按 key 放进
   # snooze 让状态栏立刻消失。注意 snooze 屏蔽的是"这个 key 的未来通知"，所以 notify_shell()
   # 每次 post 前都会把它 unsnooze 回来，否则拔一次电就会静默一整天。
   # key 里的 | 必须再套一层引号 —— su -c 后面这串还要过一遍 sh，不然会被当成管道拆掉。
-  su 2000 -c "cmd notification snooze --for 86400000 '$SHELL_NTF_KEY'" \
-    >/dev/null 2>&1
+  #
+  # 必须放后台且 setsid 脱离进程组：这一条是 hide_ui 里唯一还要 fork 一个 su 的动作
+  # （su 本身就要几十到几百毫秒），而它只是在撤一条兜底通道的通知，调用方
+  # （守护主循环 / bg-ctl hide）完全不需要等它。以前同步等，拔电那一下通知要晚这么久
+  # 才从状态栏消失。setsid 不能省：bg-ctl 由 WebUI exec 拉起，它一退出就会把
+  # 自己 fork 的后台进程一起清掉（见 bg-ctl.sh 里 start 那段的老坑）。
+  setsid su 2000 -c "cmd notification snooze --for 86400000 '$SHELL_NTF_KEY'" \
+    >/dev/null 2>&1 < /dev/null &
 }
 
 # ---------------- 熄屏保活 ----------------
@@ -565,6 +554,52 @@ wakelock_off() {
   [ "$WAKE_ON" = "1" ] || return 0
   echo "$WAKE_NAME" > /sys/power/wake_unlock 2>/dev/null
   WAKE_ON=0
+  return 0
+}
+
+# ---------------- cgroup 逃生 ----------------
+# 抗杀有两条互相独立的维度，钉 oom_score_adj 只管住其中一条。
+#
+# 另一条是进程组：从 WebUI(ksu.exec) 或终端 su 拉起的进程，会继承调用者的
+# app 进程组 `/<层>/uid_<uid>/pid_<pid>`。用户划掉 / force-stop 那个 App 时，
+# Android 对那个目录写 `cgroup.kill`，整个组一起 SIGKILL —— 与 PPid=1、
+# oom_score_adj=-1000、SELinux 上下文全都无关，trap 也一个都来不及跑。
+# 所以「抗杀指标全拉满还是被杀」的根因就在这里。
+#
+# 判据只有一条：/proc/<pid>/cgroup 的 v2 那行（0::）是 `/` 就安全，
+# 含 uid_ / pid_ 就危险。开机由 service.sh 拉起的链本来就在 `/`，
+# 函数直接返回；只有「用户点了重启守护」这类从 App 里拉起的才会需要搬。
+#
+# 搬法是把自己 pid 写进 v2 根组的 cgroup.procs，之后 fork 的子进程全部继承。
+# 本机 cgroup v2 只挂了进程组控制器（内存/CPU 在 v1 的 /dev/memcg、/dev/cpuctl，
+# 是独立挂载），迁移不影响内存记账与调度。实测 2026-12-05：
+#   写前 0::/system/uid_0/pid_4197 → 写后 0::/ ，且 memory/cpu 那几行原样不动。
+#
+# 默认静默：bg-ctl 被 WebUI 每 3 秒轮询一次 status，每次都写日志会把
+# bypass.log 刷满、还多一次 flash 写。只有真正拉起常驻链的入口传 loud。
+# 失败一律记日志，不管 loud 与否（失败了就是下一次清理还会被杀）。
+cg_escape() {
+  [ -w /sys/fs/cgroup/cgroup.procs ] || return 0
+  _cg=
+  while IFS= read -r _line; do
+    case "$_line" in 0::*) _cg=${_line#0::} ;; esac
+  done < /proc/self/cgroup
+  case "$_cg" in
+    */uid_*|*/pid_*) : ;;        # 在某个 app 进程组里，需要搬
+    *) return 0 ;;               # 已经在根组，什么都不做
+  esac
+  # 必须用 /proc/self/stat 取真实 pid，不能用 $$：
+  # POSIX 规定 $$ 在子 shell 里与父 shell 相同，调用方若用 ( ) / $( ) 包了本函数，
+  # 写 $$ 就等于搬父进程、自己原地不动（实测 2026-12-05：
+  # 子 shell 里 $$=2683 而 /proc/self/stat 是 2686，按 $$ 写时 cgroup 没变）。
+  read -r _mypid _rest 2>/dev/null < /proc/self/stat
+  case "$_mypid" in ''|*[!0-9]*) _mypid=$$ ;; esac
+  if echo "$_mypid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null; then
+    [ -n "${1:-}" ] && logi "cgroup escape ok pid=$_mypid: $_cg -> /"
+  else
+    logi "cgroup escape FAILED pid=$_mypid: $_cg"
+    return 1
+  fi
   return 0
 }
 

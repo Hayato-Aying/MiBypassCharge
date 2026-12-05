@@ -18,6 +18,12 @@
 MODDIR=${MODDIR:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}
 . "$MODDIR/bin/bg-lib.sh"
 
+# 本脚本几乎总是被 WebUI(ksu.exec) 拉起，天生就在 KernelSU 管理器的 app 进程组里。
+# 它 fork 出去的 supervise/daemon/watch 会继承这个组，管理器被划掉时整组
+# cgroup.kill（oom 分再高也没用）。所以自己先搬回 v2 根组，子进程全部继承。
+# 静默调用：status 每 3 秒被轮询一次，写日志会把 bypass.log 刷满。
+cg_escape
+
 load_conf
 find_bat
 batt_info
@@ -67,6 +73,20 @@ wake_daemon() {
   return 0
 }
 
+# 后台松开停充位：smart_clear 固有 CLEAR_GAP（默认 3 秒）+ 抢不到 flock 时两次写
+# 各重试 6×0.2 秒，最坏约 5.4 秒。WebUI 是同步 exec 本脚本拿返回值的，卡在这里
+# 就是「点一下等三五秒」。磁贴那条 2026-11-29 已改成异步，WebUI 这几处一直没改。
+#
+# 必须 setsid + </dev/null：bg-ctl 由 WebUI exec，一退出就会收掉自己 fork 的子进程
+# （hide_ui 的 snooze 踩过同一个坑，见 bg-lib.sh）。
+# 用「重新 exec 自己 + 内部子命令」而不是 sh -c 拼环境：bg-lib.sh 依赖 MODDIR、
+# DATA_DIR、CONF 等一堆变量，重建整个脚本环境最省心，代价只是后台多跑一次
+# load_conf/find_bat（几十毫秒，且在后台）。
+bypass_off_bg() {
+  setsid sh "$MODDIR/bin/bg-ctl.sh" __off_bg >/dev/null 2>&1 </dev/null &
+  return 0
+}
+
 # 改完配置后按新配置校正一次停充位，不等守护醒来。
 # 原因：mksh 在 wait 子进程时用 sigsuspend，SIGUSR1 会被屏蔽，光靠信号不可靠。
 reconcile() {
@@ -75,7 +95,9 @@ reconcile() {
   # 其余任何情形都必须释放，否则插着电也不充（v1.2 踩过）。
   [ "$BACKEND" = "input_suspend" ] && [ "$MODE" = "force_on" ] || suspend_off
   if [ "$ENABLED" != "1" ]; then
-    bypass_off_now
+    # 开关是关的，守护这时通常已被 stop_all 杀干净，没人接手，只能自己松。
+    # 但不必让调用方等这 3~5.4 秒 —— 丢给后台，WebUI 立刻拿 OK。
+    bypass_off_bg
   elif [ "$MODE" = "force_on" ]; then
     bypass_on_now
   elif [ "$ONCH" = "1" ]; then
@@ -88,7 +110,11 @@ reconcile() {
     if [ "$LEVEL" -ge "$THRESHOLD_ON" ] 2>/dev/null || [ "$LEVEL" -ge 100 ] 2>/dev/null; then
       smart_set "$THRESHOLD_ON"; write_bp 1; BP=1
     elif [ "$_bp" = "1" ]; then
-      bypass_off_now
+      # 旁路中把阈值调到当前电量之上（拖数字框最常见）会走到这里。
+      # 同样丢后台：这一步 smart_clear 要 3~5.4 秒，同步做 WebUI 就会顿。
+      # 守护活着的话下一轮 do_off 也会松一次，两次并发由 write_node 的
+      # flock -n 串行化，重复写 0x2→0 无害（写 0 就是释放）。
+      bypass_off_bg
     fi
   fi
   # 叫醒守护，让它立刻 load_conf 拿到新值。不叫醒的话它下一轮 save_conf 会用
@@ -118,12 +144,13 @@ daemon_pids() {
   done
 }
 
-# 彻底停止：先 supervise（防止它拉起 daemon），再 daemon，再 watch
+# 彻底停止：先停自愈锚点（tile-keep 会重新拉起 supervise，必须最先死），
+# 再 supervise（防止它拉起 daemon），最后 daemon、watch
 stop_all() {
+  tile_keep_stop
   for p in $(supervise_pids); do kill "$p" 2>/dev/null; done
   for p in $(daemon_pids); do kill "$p" 2>/dev/null; done
   watch_stop
-  tile_keep_stop
   # 轮询等退出，没了就立刻走（省掉固定 sleep 1）
   i=0
   while [ "$i" -lt 10 ]; do
@@ -198,6 +225,12 @@ watch_status() {
 cmd=$1
 
 case "$cmd" in
+  __off_bg)
+    # 内部子命令：由 bypass_off_bg 拉起，在后台把停充位松开后自己退出。
+    # 不对外、不要写进文档；外面直接调也能用，就是会同步卡 3~5.4 秒。
+    bypass_off_now
+    exit 0
+    ;;
   status)
     # 实时读，界面数据不受守护轮询间隔影响
     BP=$(read_bp)
@@ -217,8 +250,10 @@ case "$cmd" in
       ENABLED)
         set_key ENABLED "$v"; load_conf
         if [ "$v" = "0" ]; then
-          # 关总开关：先松开停充位（否则插电不充），再彻底停掉所有进程省电
-          bypass_off_now
+          # 关总开关：先松开停充位（否则插电不充），再彻底停掉所有进程省电。
+          # 松停充位丢后台（setsid 独立进程组，stop_all 杀不到它也不受影响），
+          # 否则用户点「关」要干等 3~5.4 秒才看到界面响应。
+          bypass_off_bg
           stop_all
           write_tile_state
           echo "OK"
@@ -239,11 +274,6 @@ case "$cmd" in
       CHECK_INTERVAL|NOTIFY|BACKEND|SMART_MODE|FALLBACK)
         set_key "$k" "$v"; load_conf
         echo "OK"
-        ;;
-
-      WATCH)
-        # 开关已取消，监听固定常开；老界面/脚本再调也只当"确保在跑"
-        set_key WATCH 1; watch_start; echo "OK"
         ;;
       *)
         echo "ERR|unknown key"
