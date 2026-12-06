@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.os.Build;
 import android.util.Log;
@@ -236,9 +237,8 @@ public class NotifyReceiver extends BroadcastReceiver {
         // 用户 2026-12-05 明确要求「按钮放在右边与通知一排」。系统默认布局的
         // action 按钮永远在正文下方单独一排，无论怎么调 addAction 都改不了，
         // 只有 setCustomContentView 自绘才能做到。
-        // 自绘的代价：深浅色、折叠态都要自己照顾 —— 布局里文字色用
-        // ?android:attr/textColorPrimary/Secondary 交给系统按主题解析，
-        // 不写死颜色，这样两种模式下都可读。
+        // 自绘的代价：深浅色要自己照顾 —— 下拉卡片固定白字、悬浮窗跟随
+        // 系统深浅色，颜色一律由代码显式 setTextColor（见下方 buildRv 说明）。
         int ridLayout = ctx.getResources().getIdentifier("noti_custom", "layout", ctx.getPackageName());
         int ridIcon   = ctx.getResources().getIdentifier("noti_icon", "id", ctx.getPackageName());
         int ridTitle  = ctx.getResources().getIdentifier("noti_title", "id", ctx.getPackageName());
@@ -248,7 +248,19 @@ public class NotifyReceiver extends BroadcastReceiver {
 
         if (ridLayout != 0) {
             try {
-                // 状态栏通知：白字（用户 2026-12-05 要求「状态栏通知要白色字」）
+                // 颜色规则（用户 2026-12-05 定稿）：
+                //   下拉卡片：**固定白字**，不跟随深浅色 —— 用户原话
+                //   「状态栏的通知字体不变，一直都是白色的」；
+                //   悬浮窗：跟随系统（深色白字、浅色黑字）。悬浮窗原来传 0
+                //   指望 XML 里 ?android:attr/textColorPrimary 由 SystemUI
+                //   按主题解析，真机实测 HyperOS 上无论深浅色都解析出黑色 ——
+                //   RemoteViews 的主题 attr 解析在自定义布局上不可靠，只能自己
+                //   判定夜间模式、显式传色。
+                boolean dark = isNightMode(ctx);
+                int cTitle = dark ? 0xFFFFFFFF : 0xDE000000;
+                int cText  = dark ? 0xB3FFFFFF : 0x8A000000;
+
+                // 下拉卡片固定白字
                 RemoteViews rv = buildRv(ctx, ridLayout, ridIcon, ridIconImg,
                         ridTitle, ridText, ridBtn, text, btnLabel, btnPi,
                         0xFFFFFFFF, 0xFFFFFFFF);
@@ -257,16 +269,12 @@ public class NotifyReceiver extends BroadcastReceiver {
                 // 复用可避免「下拉展开后布局又变回系统默认、按钮跑到下面」。
                 b.setCustomBigContentView(rv);
 
-                // 悬浮窗（heads-up）：**颜色跟随系统主题**（用户 2026-12-05：
-                // 「悬浮窗字体跟随系统，深色模式显示白色字」）。
-                // 传 0 表示"不覆盖"，让 XML 里的 ?android:attr/textColorPrimary /
-                // textColorSecondary 由系统按当前主题解析 —— 深色模式自动白字、
-                // 浅色模式自动黑字，不需要我们判断 isNightMode。
+                // 悬浮窗（heads-up）用动态颜色。
                 // setCustomHeadsUpContentView 从 API 24 起可用，本 App minSdk=24，
                 // 不需要版本判断。
                 RemoteViews hu = buildRv(ctx, ridLayout, ridIcon, ridIconImg,
                         ridTitle, ridText, ridBtn, text, btnLabel, btnPi,
-                        0, 0);
+                        cTitle, cText);
                 b.setCustomHeadsUpContentView(hu);
             } catch (Throwable t) {
                 // 自定义布局失败不能影响通知本身：退回系统默认布局（按钮在下方）
@@ -285,13 +293,12 @@ public class NotifyReceiver extends BroadcastReceiver {
     /**
      * 填充一份自定义通知布局。
      *
-     * 同一份 layout 出两份 RemoteViews：状态栏固定白字、悬浮窗跟随系统主题。
+     * 同一份 layout 出两份 RemoteViews：下拉卡片（固定白字）与悬浮窗（动态色）。
+     * 颜色一律由调用方显式传入，这里总是 setTextColor 强制覆盖 —— 不依赖 XML
+     * 里的 ?android:attr/textColorPrimary：RemoteViews 的主题 attr 在 SystemUI
+     * 侧的解析实测不跟随夜间模式（HyperOS 上恒为黑），attr 只作为 XML 兜底存在。
      *
-     * 颜色传 0 = **不覆盖**，保留 XML 里的 ?android:attr/textColorPrimary /
-     * textColorSecondary，由系统按当前主题解析（深色模式自动白字）。
-     * 非 0 才用 setTextColor 强制覆盖。
-     *
-     * 用"可选覆盖"而不是两套 layout 文件：布局结构完全一样，只有颜色不同，
+     * 用"调用方传色"而不是两套 layout 文件：布局结构完全一样，只有颜色不同，
      * 维护两份 XML 迟早会改漏一处。
      */
     private static RemoteViews buildRv(Context ctx, int ridLayout,
@@ -463,6 +470,26 @@ public class NotifyReceiver extends BroadcastReceiver {
             return id;
         } catch (Throwable t) {
             return 0;
+        }
+    }
+
+    /**
+     * 夜间模式判定：通知文字颜色要跟随系统深浅色（用户 2026-12-05 要求）。
+     *
+     * App 进程的 Configuration 跟随系统：本进程由 NotifyProvider 经 content call
+     * 拉起，首次取 Resources 就同步当前系统配置；系统深浅色切换时即使进程活着，
+     * 配置变化也会推进来。所以直接读 app 端 uiMode 即可，不需要任何系统 API。
+     *
+     * 读失败按浅色处理：浅色给黑字，在白色卡片上至少可读；深色背景黑字才真的瞎。
+     */
+    private static boolean isNightMode(Context ctx) {
+        try {
+            return (ctx.getResources().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+        } catch (Throwable t) {
+            Log.w(TAG, "isNightMode failed, assume light", t);
+            return false;
         }
     }
 }
