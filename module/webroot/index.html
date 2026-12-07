@@ -118,6 +118,19 @@
   </section>
 
   <section class="card">
+    <div class="row">
+      <div class="rowtext">
+        <div class="k">隐藏桌面图标</div>
+        <div class="d" id="iconDesc">隐藏后长按磁贴进设置</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="hideIcon">
+        <span class="track"></span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
     <div class="loghead">
       <span>运行日志</span>
       <button class="mini" id="btnLog">刷新</button>
@@ -373,6 +386,13 @@ window.__BG_VER__ = "1.8.4";
     var enabledWant = enabledIntent !== null ? enabledIntent
                     : (vconf.ENABLED !== undefined ? vconf.ENABLED : '1');
     $('enabled').checked = String(enabledWant) !== '0';
+
+    /* 隐藏桌面图标：纯 App 组件状态，与充电链路无关，所以不受总开关影响 */
+    var iconHidden = String(vconf.HIDE_ICON === undefined ? '0' : vconf.HIDE_ICON) === '1';
+    $('hideIcon').checked = iconHidden;
+    $('iconDesc').textContent = iconHidden
+      ? '已隐藏 · 长按磁贴进设置'
+      : '隐藏后长按磁贴进设置';
   }
 
   /* ---------------- 拉数据 ---------------- */
@@ -629,6 +649,29 @@ window.__BG_VER__ = "1.8.4";
             });
           });
         }).then(function () { refreshState(); });
+      });
+    });
+
+    /* 隐藏桌面图标：只禁 LAUNCHER 那个 activity-alias，
+       磁贴、通知 provider、这个 WebUI 全都不受影响，所以不会把自己锁死。 */
+    $('hideIcon').addEventListener('change', function () {
+      var v = this.checked ? 1 : 0;
+      pendingConf.HIDE_ICON = String(v);
+      render();
+      nextFrame(function () {
+        sh(CTL + ' set HIDE_ICON ' + v).then(function (r) {
+          var t = (r || '').trim();
+          if (/^ERR/.test(t)) {
+            delete pendingConf.HIDE_ICON;
+            return loadConf().then(function () { toast(t.slice(4) || '设置失败', true); });
+          }
+          return loadConf().then(function () {
+            conf.HIDE_ICON = String(v);
+            delete pendingConf.HIDE_ICON;
+            render();
+            nextFrame(function () { toast(v ? '已隐藏桌面图标' : '桌面图标已恢复'); });
+          });
+        });
       });
     });
 

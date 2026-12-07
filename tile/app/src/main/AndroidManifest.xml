@@ -15,9 +15,15 @@
         android:label="@string/app_name"
         android:supportsRtl="true">
 
-        <!-- 这个 Activity 就是模块 WebUI 的宿主：桌面图标、磁贴长按，两个入口都到它。
+        <!-- 这个 Activity 就是模块 WebUI 的宿主，入口只剩磁贴长按这一个。
              长按磁贴走 QS_TILE_PREFERENCES —— TileService 没有 onLongClick，
-             系统只认这个 action（android-35 的桩里也确认没有别的钩子）。 -->
+             系统只认这个 action（android-35 的桩里也确认没有别的钩子）。
+
+             桌面图标（MAIN/LAUNCHER）刻意拆到下面的 activity-alias 上：
+             隐藏图标只要 `pm disable <pkg>/.Launcher` 禁掉这个别名即可，
+             MainActivity 本身、TileService、NotifyProvider 全都不受影响。
+             若把 LAUNCHER 留在这里，隐藏图标就等于禁掉 MainActivity ——
+             连磁贴长按的设置页一起没了，用户再没有入口打开 WebUI 去改回来。 -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|navigation|uiMode"
@@ -27,13 +33,23 @@
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
         </activity>
+
+        <!-- 桌面图标的唯一承载者。app 里「隐藏桌面图标」开关就是禁用它 -->
+        <activity-alias
+            android:name=".Launcher"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <service
             android:name=".BypassTile"

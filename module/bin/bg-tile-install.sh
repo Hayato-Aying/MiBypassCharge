@@ -52,6 +52,18 @@ grant_noti() {
   return 0
 }
 
+# 重装会把 activity-alias 的 enabled 状态重置回 true，
+# 装完按配置重新应用一次「隐藏桌面图标」，否则用户设的隐藏会被安装冲掉。
+reapply_icon() {
+  _hide=$(sed -n 's/^HIDE_ICON=//p' /data/adb/MiBypassCharge/config.conf 2>/dev/null | head -1)
+  # 组件名必须写全（简写 .Launcher 时 pm 只回 "new state: default"），
+  # 而且只能用 pm disable / enable —— disable-user 对 activity-alias 不生效。
+  case "$_hide" in
+    1) pm disable "$PKG/$PKG.Launcher" >/dev/null 2>&1 ;;
+  esac
+  return 0
+}
+
 if [ -z "$APK" ] || [ ! -f "$APK" ]; then
   APK=""
   for _c in \
@@ -88,6 +100,7 @@ for _opt in "-r -g --user 0" "-r -g" "-r -g -i com.android.vending" "-r -g -i co
     *Success*)
       rm -f "$TMP" 2>/dev/null
       grant_noti
+      reapply_icon
       echo "OK|已安装"
       exit 0
       ;;

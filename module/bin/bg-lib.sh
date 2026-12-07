@@ -45,6 +45,7 @@ BACKEND=smartchg
 SMART_MODE=3
 FALLBACK=1
 NOTIFY=0
+HIDE_ICON=0
 MANUAL_FROM='
 
 [ -f "$CONF" ] || printf '%s\n' "$DEFAULT_CONF" > "$CONF"
@@ -60,6 +61,7 @@ load_conf() {
   [ -z "$BACKEND" ] && BACKEND=smartchg
   [ -z "$SMART_MODE" ] && SMART_MODE=3
   [ -z "$FALLBACK" ] && FALLBACK=1
+  [ -z "$HIDE_ICON" ] && HIDE_ICON=0
   # force_off 重新成为正式状态 —— 磁贴的"关"就是它。
   # 原来这里有一条 v1.7.2 的迁移，会把 force_off 强行改回 auto；那样磁贴关掉后
   # 一切回 auto，而 auto 在电量≥阈值时本来就该继续旁路，表现就是"关不掉"。
@@ -68,6 +70,7 @@ load_conf() {
   # WATCH 这个键已经删掉了（插拔监听固定常开，没有开关），老配置里可能还留着
   # 一行 `WATCH=`：source 成多余变量无害，但留着脏，顺手整份重写掉。
   if ! grep -q '^CHECK_INTERVAL=' "$CONF" 2>/dev/null \
+     || ! grep -q '^HIDE_ICON=' "$CONF" 2>/dev/null \
      || grep -q '^WATCH=' "$CONF" 2>/dev/null; then
     save_conf
   fi
@@ -83,6 +86,7 @@ save_conf() {
     echo "SMART_MODE=$SMART_MODE"
     echo "FALLBACK=$FALLBACK"
     echo "NOTIFY=$NOTIFY"
+    echo "HIDE_ICON=$HIDE_ICON"
     echo "MANUAL_FROM=$MANUAL_FROM"
   } > "$CONF"
 }
@@ -446,6 +450,32 @@ write_tile_state() {
 # 小图标只能是系统那套灰图，而且部分 ROM（实测 Android 16 / HyperOS 3）上会被静默丢弃。
 # App 没装时退回原来那条，行为与旧版一致。
 NOTIFY_PKG=com.changxyz.mibypasscharge.tile
+
+# ---- 桌面图标 ----
+# 隐藏桌面图标 = 禁掉 LAUNCHER 那个 activity-alias（AndroidManifest 里 .Launcher）。
+# 绝对不能改成禁 MainActivity：磁贴长按的设置页就是它，禁了用户再没有入口改回来。
+# provider / TileService 都不受组件禁用影响，所以通知和磁贴照常工作。
+# 开机早期 pm 会失败（PackageManager 还没就绪），因此重试几次；
+# 本函数幂等，多调几次没有副作用。App 没装时直接跳过。
+apply_icon() {
+  pm list packages 2>/dev/null | grep -qx "package:$NOTIFY_PKG" || return 0
+  # 组件名必须写全（pkg/pkg.Launcher）。用 `<pkg>/.Launcher` 这种简写时 pm 不报错，
+  # 但只回 "new state: default" —— 等于什么都没做，图标照旧。2026-12-06 实测踩到。
+  #
+  # 而且只能用 `pm disable` / `pm enable`，**不能用 `disable-user --user 0`**：
+  # 后者对 activity-alias 这个组件不生效（它只回显当前状态，比如在 enabled 时
+  # 也回 "new state: enabled"），看上去成功、实际图标没变。同样是 2026-12-06 实测。
+  _comp="$NOTIFY_PKG/${NOTIFY_PKG}.Launcher"
+  case "$HIDE_ICON" in 1) _ai=disable ;; *) _ai=enable ;; esac
+  _ic=0
+  while [ "$_ic" -lt 3 ]; do
+    pm "$_ai" "$_comp" >/dev/null 2>&1 && return 0
+    _ic=$((_ic + 1))
+    [ "$_ic" -lt 3 ] && sleep 2
+  done
+  logi "apply_icon: pm $_ai 失败（HIDE_ICON=$HIDE_ICON）"
+  return 1
+}
 
 notify_via_app() {
   # shell → App 唯一可靠的一条路是 ContentProvider（App 里对应 NotifyProvider）：

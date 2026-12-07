@@ -283,6 +283,15 @@ case "$cmd" in
         set_key "$k" "$v"; load_conf
         echo "OK"
         ;;
+      HIDE_ICON)
+        # 隐藏桌面图标：只禁 LAUNCHER 那个 activity-alias，磁贴/通知 provider 不受影响
+        case "$v" in
+          0|1) ;;
+          *) echo "ERR|HIDE_ICON 只接受 0 或 1"; exit 1 ;;
+        esac
+        set_key HIDE_ICON "$v"; load_conf; apply_icon
+        echo "OK"
+        ;;
       *)
         echo "ERR|unknown key"
         exit 1
@@ -329,6 +338,9 @@ case "$cmd" in
 
   boot)
     # 开机入口：ENABLED=0 时什么都不起（彻底省电），否则拉起完整链路
+    # 桌面图标设置与总开关无关，开机一律按配置重新应用一次：
+    # App 覆盖安装/重装会把组件状态重置回 enabled，不在这补就会"隐藏着突然又冒出来"。
+    apply_icon
     if [ "$ENABLED" != "1" ]; then
       bypass_off_now
       stop_all          # 连残留进程一起清，保证"关了就是零占用"
