@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.changxyz.mibypasscharge.tile"
-    android:versionCode="10840"
-    android:versionName="1.8.4">
+    android:versionCode="10850"
+    android:versionName="1.8.5">
 
     <!-- 充电提醒由本 App 发出（带 App 图标）。Android 13+ 还必须拿到运行时权限，
          模块安装脚本会用 `pm grant` 直接授予，失败时用户可在系统设置里手动开。 -->

@@ -334,11 +334,14 @@ smart_clear() {        # 实测：只写 0 有时解不掉，必须先 0x2 再 0
 }
 
 # 该写多少"停充电量"：
-#   auto     → THRESHOLD_ON（这时 LEVEL 已经 ≥ 阈值，写进去立刻生效）
-#   force_on → 当前电量（用户点"立即旁路"时不管阈值，马上停）
+#   auto      → THRESHOLD_ON（这时 LEVEL 已经 ≥ 阈值，写进去立刻生效）
+#   force_on  → 当前电量（用户点"立即旁路"时不管阈值，马上停）
+#   force_off → 当前电量。正常路径下 force_off 恒 WANT=0 不会走到这里；
+#               唯一会调的是「充满到 100% 自动转旁充」，按当前电量写 100 才精确，
+#               否则会跟随 THRESHOLD_ON（用户关掉阈值开关后那个值可能是 80）。
 smart_target_level() {
   case "$MODE" in
-    force_on) lv=$LEVEL ;;
+    force_on|force_off) lv=$LEVEL ;;
     *)        lv=$THRESHOLD_ON ;;
   esac
   [ -z "$lv" ] && lv=80

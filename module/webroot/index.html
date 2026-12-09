@@ -149,7 +149,7 @@
 
 <script>
 /* 旁路供电 WebUI（单文件，无外链脚本，避免 WebView 缓存旧代码） */
-window.__BG_VER__ = "1.8.4";
+window.__BG_VER__ = "1.8.5";
 (function () {
   'use strict';
 
@@ -329,6 +329,7 @@ window.__BG_VER__ = "1.8.4";
        否则 auto 到阈值停充时，界面看上去像"手动旁路开着"（注意保持） */
     var modeName = { auto: '按阈值自动', force_on: '立即旁充', force_off: '已关闭' }[mode] || '按阈值自动';
     if (mode === 'auto' && bp) modeName = '按阈值自动 · 旁充中';
+    if (mode === 'force_off' && bp) modeName = '已关闭 · 旁充中';
     $('modeText').textContent = modeName;
     $('chargerText').textContent = plugged ? '已插电' : '未插电';
 
@@ -336,8 +337,10 @@ window.__BG_VER__ = "1.8.4";
     var btnAuto = $('btnAuto');
     var manual = (mode === 'force_on');
     /* auto 到阈值时驱动已经停充：这时候这个按钮必须表示"现在就要充"，
-       否则用户点一下反而落进 force_on，把手动旁路锁死（注意保持） */
-    var autoStopped = (mode === 'auto' && bp);
+       否则用户点一下反而落进 force_on，把手动旁路锁死（注意保持）
+       force_off 充满到 100% 自动转旁充时同理，否则按钮会显示"立即旁充"，
+       点下去把用户锁成手动旁路 —— 与他的意图正好相反。 */
+    var autoStopped = ((mode === 'auto' || mode === 'force_off') && bp);
     /* 磁贴和这里共用同一套 MODE：
          force_on  = 手动旁路（一直不充电）
          force_off = 已关闭（正常充电，不管阈值）
@@ -453,8 +456,9 @@ window.__BG_VER__ = "1.8.4";
     var btn = $('btnToggle');
     var wasManual = (state.MODE === 'force_on');
     /* auto 模式下已经在停充（bp）时，按钮的语义是"现在恢复充电"，
-       点它要落到 force_off，而不是把当前状态升级成手动旁路。 */
-    var autoStopped = (state.MODE === 'auto') && state.BP === '1';
+       点它要落到 force_off，而不是把当前状态升级成手动旁路。
+       force_off 满电转旁充时同理。 */
+    var autoStopped = ((state.MODE === 'auto' || state.MODE === 'force_off') && state.BP === '1');
     var nextManual = autoStopped ? false : !wasManual;
     function paintToggle(m) {
       btn.textContent = m ? '恢复正常充电' : (autoStopped ? '现在恢复充电' : '立即旁充');

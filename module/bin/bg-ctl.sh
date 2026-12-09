@@ -430,6 +430,12 @@ case "$cmd" in
     elif [ "$_tm" != "force_on" ]; then
       set_key MANUAL_FROM ""
     fi
+    # 满电转旁充（force_off + 100%）下用户点「恢复充电」：必须记一笔否决，
+    # 否则旁路时电量恒为 100%，守护下一轮又满足 LEVEL>=100 立刻写回停充位，
+    # 用户看到的就是"点了没反应"。电量掉下 100% 由守护自动清除这个标记。
+    if [ "$_tm" != "force_on" ] && [ "$BP" = "1" ] && [ "$LEVEL" -ge 100 ] 2>/dev/null; then
+      set_key MANUAL_FROM full
+    fi
     set_key MODE "$_tm"
     load_conf
     batt_info

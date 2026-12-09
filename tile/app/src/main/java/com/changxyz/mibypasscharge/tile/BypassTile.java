@@ -257,7 +257,8 @@ public class BypassTile extends TileService {
         if (st == null || st.isEmpty()) return false;
         String mode = kv(st, "MODE");
         if ("force_on".equals(mode)) return true;
-        return "auto".equals(mode) && "1".equals(kv(st, "BP"));
+        // force_off 满电转旁充（BP=1）也算旁充：磁贴点击语义才正确（点它=恢复充电）
+        return ("auto".equals(mode) || "force_off".equals(mode)) && "1".equals(kv(st, "BP"));
     }
 
 
@@ -298,7 +299,14 @@ public class BypassTile extends TileService {
         if (isBypassing(st)) {
             t.setState(Tile.STATE_ACTIVE);
             t.setLabel(LABEL);
-            String src = "force_on".equals(mode) ? "立即旁充" : "阈值 " + lv + "% · 旁充中";
+            String src;
+            if ("force_on".equals(mode)) {
+                src = "立即旁充";
+            } else if ("force_off".equals(mode)) {
+                src = "已关闭 · 旁充中";
+            } else {
+                src = "阈值 " + lv + "% · 旁充中";
+            }
             setSubtitle(t, src + (plugged ? "" : " · 未插电") + tail);
         } else if ("force_off".equals(mode)) {
             t.setState(Tile.STATE_INACTIVE);

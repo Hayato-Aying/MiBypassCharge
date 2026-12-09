@@ -181,6 +181,11 @@ do_on() {
   if smart_set "$lvl" && wait_stopped "$VERIFY_ON_TRIES"; then
     BP=1; write_bp 1
     ACT=1
+    # 记下停充位当前被设成了多少：松开逻辑靠「LAST_SMART != off」判断要不要
+    # smart_clear。以前这里不更新，而 force_off 下永远走不到 do_on，所以没暴露；
+    # v1.8.5 起 force_off 满电会 do_on，若此处不记，用户随后点「恢复充电」时
+    # 松开逻辑会以为停充位已经松开而跳过 smart_clear —— 手机就停在 100% 不充电。
+    LAST_SMART="$lvl"
     logi "BP ON smartchg level=$lvl now=$LEVEL cur=$CUR"
     # 通知不在这里发：文案取决于「这轮是插电跳变还是充电中爬到阈值」，
     # 只有主循环知道，统一由它执行完发一条（见「通知（二）」）。
@@ -202,6 +207,8 @@ do_on() {
       save_conf
       BP=1; write_bp 1
       ACT=3
+      # 兜底断充走的是 input_suspend，smart_chg 位根本没被写。
+      LAST_SMART="off"
       return 0
     fi
     suspend_off
@@ -225,6 +232,8 @@ do_off() {
   esac
 
   BP=0; write_bp 0
+  # 与 do_on 里的赋值对称：停充位已经松开，让下面的松开逻辑别重复 smart_clear。
+  LAST_SMART="off"
 
   # 拔了电就别等它"充上"了（拔着电永远等不到，会白等 20 多秒）
   # 拔电不弹通知（用户明确要求）：只记日志。
@@ -380,7 +389,15 @@ while true; do
   # LAST_PLUG 为空是开机首轮，只初始化不弹（防开机误报），与原来语义一致。
   if [ "$NOTIFY" = "1" ] && [ -n "$LAST_PLUG" ] && [ "$MANUAL_TICK" != "1" ]; then
     FIRST=0
-    if [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$PLUG" = "1" ]; then
+    if [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$PLUG" = "1" ] \
+       && [ "$MODE" = "force_off" ] && [ "$ENABLED" = "1" ] && [ "$BP" != "1" ] \
+       && [ "$ONCH" = "1" ] && [ "$LEVEL" -ge 100 ] && [ "$MANUAL_FROM" != "full" ]; then
+      # force_off（旁充和阈值都关）：满电这一刻由下面的裁决块决定是否转旁充，
+      # 文案也由它发（命中 ACT=1 时是「已充满，转旁路充电」）。
+      # 这里必须让路：以前这里先发「已充满」并把 PLUG_NOTIFIED 置 1，
+      # 下面那条 force_off 分支就被 PLUG_NOTIFIED 挡死，专属文案永远发不出来。
+      :
+    elif [ "$_full" = "1" ] && [ "$LAST_FULL" != "1" ] && [ "$PLUG" = "1" ]; then
       # 满电通常还在充（BP=0），给「立即旁路」按钮；已经在旁路时给「恢复正常充电」。
       # 用户 2026-12-05 批准：满电也挂按钮，这是最典型的"该停没停"场景。
       if [ "$BP" = "1" ]; then
@@ -421,18 +438,6 @@ while true; do
   LAST_PLUG=$PLUG
   LAST_FULL=$_full
 
-  # 功能关闭 / 强制充电：必须保证停充位是松开的。
-  # 踩过的坑：拔电时把 smart_chg 留成「充到 80 停」，插上电后又关掉开关，
-  # 结果没有任何地方去清它 —— 手机一直不充电（79% 卡了半天）。
-  if [ "$ENABLED" != "1" ] || [ "$MODE" = "force_off" ]; then
-    suspend_off
-    if [ "$LAST_SMART" != "off" ]; then
-      smart_clear
-      LAST_SMART="off"
-      logi "停充位已松开（ENABLED=$ENABLED MODE=$MODE）"
-    fi
-  fi
-
   # force_off 是终态，别再"贴心"地充满后偷偷改回 auto。
   # 以前这里 LEVEL>=100 就 set_key MODE auto，结果用户点「恢复正常充电」
   # （语义 = 立即旁充和按阈值自动都没开）之后，手机一充满，
@@ -448,7 +453,32 @@ while true; do
         WANT=1
         ;;
       force_off)
-        WANT=0
+        # v1.8.5 需求：总开关开、旁充与阈值都关（force_off）时，充电到 100%
+        # 也自动转旁充。旧行为是 force_off 恒 WANT=0（永不旁充）。
+        # 注意：MODE 保持 force_off 不动，绝不偷偷改回 auto（见上方注释）。
+        # 去抖余量沿用 auto 分支口径：已在旁充时掉到 95% 以下才退出，
+        # 否则满电附近电压回落会导致旁充/充电来回切。
+        #
+        # MANUAL_FROM=full：用户满电时主动点了「现在恢复充电」，这次满电就别再自动转。
+        # 必须记一笔，否则旁充时电量恒为 100%，下一轮又满足 LEVEL>=100，
+        # 停充位被立刻写回去 —— 用户看到的就是"点了没反应"。
+        # 电量掉下 100% 即失效（下次充满仍会自动转）。
+        if [ "$MANUAL_FROM" = "full" ]; then
+          if [ "$LEVEL" -lt 100 ] 2>/dev/null; then
+            set_key MANUAL_FROM ""
+            MANUAL_FROM=""
+            logi "电量已回落 $LEVEL%，满电转旁充恢复自动"
+          fi
+          WANT=0
+        elif [ "$ONCH" != "1" ]; then
+          WANT=0
+        elif [ "$LEVEL" -ge 100 ] 2>/dev/null; then
+          WANT=1
+        elif [ "$BP" = "1" ] && [ "$LEVEL" -ge 95 ] 2>/dev/null; then
+          WANT=1
+        else
+          WANT=0
+        fi
         ;;
       *)
         # 纯阈值裁决（v1.8.2 起去掉了「用到多少才充」的下限）。
@@ -481,6 +511,20 @@ while true; do
   # 没插电就没必要维持旁路
   if [ "$ONCH" != "1" ] && [ "$MODE" != "force_on" ]; then
     WANT=0
+  fi
+
+  # 功能关闭 / 强制充电：必须保证停充位是松开的。
+  # 踩过的坑：拔电时把 smart_chg 留成「充到 80 停」，插上电后又关掉开关，
+  # 结果没有任何地方去清它 —— 手机一直不充电（79% 卡了半天）。
+  # 例外：force_off 且满电转旁充（WANT=1）时不松开，否则每轮都会拆掉停充位。
+  # 这里在决策之后，可以直接用 WANT 判断。
+  if [ "$ENABLED" != "1" ] || { [ "$MODE" = "force_off" ] && [ "$WANT" != "1" ]; }; then
+    suspend_off
+    if [ "$LAST_SMART" != "off" ]; then
+      smart_clear
+      LAST_SMART="off"
+      logi "停充位已松开（ENABLED=$ENABLED MODE=$MODE WANT=$WANT）"
+    fi
   fi
 
   TICK=$((TICK + 1))
@@ -540,6 +584,10 @@ while true; do
       # 必须排在 ACT=1 之前：插电即过阈值时 ACT=1 与 PLUG_NEW=1 同时成立，
       # 排在后面会被前一个分支抢走（这正是回归的原因）。
       push_ui "正在旁路充电" off
+    elif [ "$ACT" = "1" ] && [ "$MODE" = "force_off" ]; then
+      # v1.8.5：force_off（旁充和阈值都关）下充满自动转旁充，单独出条通知。
+      # 排 auto 之前：force_off 比 auto 更明确，文案不同。
+      push_ui "已充满，转旁路充电" off
     elif [ "$ACT" = "1" ] && [ "$MODE" = "auto" ]; then
       push_ui "已到阈值 ${LEVEL}%，转旁路充电" off
     elif [ "$PLUG_NEW" = "1" ] && [ "$ENABLED" = "1" ] && [ "$MODE" = "auto" ]; then
