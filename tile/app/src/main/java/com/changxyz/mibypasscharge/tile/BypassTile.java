@@ -65,6 +65,9 @@ public class BypassTile extends TileService {
     private static final int REFRESH_TRIES = 8;
     private int refreshLeft = 0;
 
+    /** 副本已经能读到之后，面板开着期间的固定刷新节奏，与 WebUI 的 3 秒轮询一致。 */
+    private static final long POLL_MS = 3000;
+
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile String lastErr = "尚未初始化";
@@ -114,9 +117,14 @@ public class BypassTile extends TileService {
             String st = readStateFile();
             if (st != null) {
                 applyState(st);
-                // 副本已经是守护刚写的（不是重启前的陈货），就不用再刷了
-                if (!isStale(kv(st, "TS"))) { stopRefreshing(); return; }
+                /* 副本能读到就按 POLL_MS 一直跟下去，直到 onStopListening。
+                   以前这里是"副本不陈旧就 stopRefreshing"：控制中心只要一直开着，
+                   磁贴就停在打开那一刻的状态，而 App 里 3 秒一刷 —— 两边自然对不上。
+                   这里只读一个几行的小文件、不起 su，代价可以忽略。 */
+                ui.postDelayed(this, POLL_MS);
+                return;
             }
+            // 副本还没写出来（刚开机 / 守护没起）：短间隔多试几次，试不到就停
             if (--refreshLeft > 0) ui.postDelayed(this, REFRESH_MS);
         }
     };
@@ -247,18 +255,31 @@ public class BypassTile extends TileService {
     }
 
     /**
-     * 「正在旁充」的判据，和 WebUI 的按钮完全一致：
-     *   · force_on                    —— 手动立即旁充
-     *   · auto 且 BP=1                —— 按阈值自动已经充到停止值，物理上就是在旁充
-     * 只看 MODE 的话，阈值自动停在 80% 时磁贴还是灰的，而 App 里按钮已经变成
-     * 「现在恢复充电」，就是你说的"两边不同步"。
+     * 「正在旁充」的判据，与 WebUI 的按钮同源（index.html: bp = BP && stopped && enabledOn）：
+     *   · force_on                            —— 手动立即旁充（对应 WebUI 的 manual 分支）
+     *   · auto / force_off 且 BP=1 且电流≈0   —— 驱动已经停充，物理上就是在旁充
+     * 只看 MODE/BP 不够：BP 是记账位，驱动补电时它会短暂失真（电流还很大），
+     * 这段窗口里 WebUI 显示「补电中」、磁贴却显示「旁充中」，就是两边不同步。
+     * 所以补上同一条电流阈值，与 WebUI 逐字一致。
+     * ENABLED=0 刻意不在这里判：applyState 已先走「总开关未开」分支，
+     * 放进这里反而会改掉「总开关关着时点磁贴」的方向（磁贴不越权替用户开总开关）。
      */
     private static boolean isBypassing(String st) {
         if (st == null || st.isEmpty()) return false;
         String mode = kv(st, "MODE");
         if ("force_on".equals(mode)) return true;
+        if (!"auto".equals(mode) && !"force_off".equals(mode)) return false;
         // force_off 满电转旁充（BP=1）也算旁充：磁贴点击语义才正确（点它=恢复充电）
-        return ("auto".equals(mode) || "force_off".equals(mode)) && "1".equals(kv(st, "BP"));
+        return "1".equals(kv(st, "BP")) && isStopped(kv(st, "CUR"));
+    }
+
+    /** 与 WebUI 的 stopped 同口径：|CUR| < 120000；读不到/非数字按 0 算（WebUI 的 num(CUR,0)）。 */
+    private static boolean isStopped(String cur) {
+        long v = 0;
+        if (cur != null) {
+            try { v = Long.parseLong(cur.trim()); } catch (Exception ignored) { v = 0; }
+        }
+        return Math.abs(v) < 120000L;
     }
 
 

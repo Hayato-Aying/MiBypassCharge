@@ -427,9 +427,17 @@ print_state() {
 
 # 状态变化时立刻刷磁贴副本 —— 磁贴要即时反映"旁路开了/关了"，等下一个
 # 定时轮次会慢半分钟。电流/电压/温度不参与比较：它们一直在抖，参与就是每轮都刷。
+# 但"停没停"(|CUR|<120mA)必须参与：磁贴的旁充判据和 WebUI 一样是 BP=1 且电流≈0，
+# 只比 LEVEL/STATUS 的话，补电结束电流归零那一刻副本不刷新，磁贴会一直停在"补电中"。
+# 比的是布尔而不是电流原值：布尔不变 ⇒ 副本里那个旧 CUR 与新 CUR 同在阈值的同一侧，
+# 两边判出来的结果必然相同，所以不会因此每轮都写盘。空值/非数字按 0 算，与 WebUI 一致。
 STATE_SIG=""
 save_state() {
-  _sig="$LEVEL|$STATUS|$BP|$MODE|$ENABLED|$ONCH|$BACKEND"
+  case "$CUR" in
+    ''|*[!0-9-]*) _stop=1 ;;
+    *) if [ "${CUR#-}" -lt 120000 ]; then _stop=1; else _stop=0; fi ;;
+  esac
+  _sig="$LEVEL|$STATUS|$BP|$MODE|$ENABLED|$ONCH|$BACKEND|$_stop"
   [ "$_sig" = "$STATE_SIG" ] && return 0
   STATE_SIG=$_sig
   write_tile_state
