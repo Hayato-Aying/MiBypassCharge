@@ -44,7 +44,7 @@ CHECK_INTERVAL=30
 BACKEND=smartchg
 SMART_MODE=3
 FALLBACK=1
-NOTIFY=0
+NOTIFY=1
 HIDE_ICON=0
 MANUAL_FROM='
 
@@ -56,7 +56,7 @@ load_conf() {
   [ -z "$THRESHOLD_ON" ] && THRESHOLD_ON=80
   [ -z "$MODE" ] && MODE=auto
   [ -z "$ENABLED" ] && ENABLED=1
-  [ -z "$NOTIFY" ] && NOTIFY=0
+  [ -z "$NOTIFY" ] && NOTIFY=1
   MANUAL_FROM=${MANUAL_FROM:-}
   [ -z "$BACKEND" ] && BACKEND=smartchg
   [ -z "$SMART_MODE" ] && SMART_MODE=3
