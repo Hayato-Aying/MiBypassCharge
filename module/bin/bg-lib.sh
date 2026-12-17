@@ -518,8 +518,29 @@ notify_via_app() {
            --arg "$1" 2>&1)
   case "$_NVR" in
     *ok=true*) return 0 ;;
+    # 一点输出都没有：既不是成功也不是失败，是「不知道」（见 notify() 里的处理）。
+    '')        return 2 ;;
   esac
   return 1
+}
+
+# 通知到底在不在通知栏里 —— 只在 App 通道「无输出」这种不确定的情况下才调。
+#
+# 为什么要它：provider 的 call() 是**同步执行完 NotifyReceiver.handle() 才返回 Bundle**
+# 的，所以「content 一点输出都没有」只说明 content 这个进程没拿到返回值
+# （Binder 超时 / App 被 freezer 冻住），通知本身往往已经落到通知栏了。
+# 这时候若按失败回落 shell 通道，用户就看到两条：App 一条 + com.android.shell 一条，
+# 后者本机还撤不掉（见 hide_ui）。2026-12-17 用户报「不光 app 通知，shell 也通知了」
+# 就是这条路径，日志里对应这一对：
+#   notify: App 通道失败 retry (content 无输出（App 可能被冻结）)
+#   notify: App 通道两次都失败，回落 shell（本条无按钮）
+#
+# 判据用文案而不是 id：通知 id 固定 19778 且同 id 覆盖，光看「有这条通知」
+# 分不清是这次刚发的还是上一轮的残留。
+# 代价约 200~270ms，只在异常路径上付；正常路径 content 一次就回 ok=true，不查。
+ntf_present() {
+  dumpsys notification --noredact 2>/dev/null \
+    | grep -qF "android.text=String ($1)"
 }
 
 # shell 通道：不依赖 App 进程，任何时候都发得出去。
@@ -573,6 +594,12 @@ notify() {
     # 根因是 bg-tile-keep.sh 的 pidof 认不到进程、保活失效）。
     _why=$_NVR
     [ -n "$_why" ] || _why="content 无输出（App 可能被冻结）"
+    # 先核实通知是不是其实已经进通知栏了（见 ntf_present 的注释）：
+    # 已经在，就既不用重试也不用回落 —— 重试会再发一次、回落会多一条 shell 的。
+    if ntf_present "$1"; then
+      logi "notify: App 通道无回执但通知已在栏内，不重试不回落 ($_why)"
+      return 0
+    fi
     logi "notify: App 通道失败 retry ($_why)"
     if notify_via_app "$1" "$2"; then
       logi "notify: App 通道重试成功"
@@ -580,6 +607,11 @@ notify() {
     fi
     _why2=$_NVR
     [ -n "$_why2" ] || _why2="content 无输出（App 可能被冻结）"
+    # 重试同样可能「发到了但没回执」，回落前再确认一次。
+    if ntf_present "$1"; then
+      logi "notify: App 通道重试无回执但通知已在栏内，不回落 ($_why2)"
+      return 0
+    fi
     logi "notify: App 通道两次都失败，回落 shell（本条无按钮）($_why2)"
   else
     logi "notify: 磁贴 App 未安装，直接走 shell 通道（无按钮）"

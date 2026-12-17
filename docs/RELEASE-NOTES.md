@@ -132,10 +132,10 @@
 `已恢复充电` 是「跌到恢复点」的产物，随滞回逻辑一起去掉了。
 
 去重规则不变：跳变才发、开机首轮静默、共用同一个通知 tag（新的盖掉旧的）。
-通知默认仍关着（`NOTIFY=0`），要开：
+通知默认已开（`NOTIFY=1`），要关：
 
 ```sh
-su -c 'sh /data/adb/modules/MiBypassCharge/bin/bg-ctl.sh set NOTIFY 1'
+su -c 'sh /data/adb/modules/MiBypassCharge/bin/bg-ctl.sh set NOTIFY 0'
 ```
 
 （走 shell 兜底通道时还有两个坑要绕：root 直接 `cmd notification post` 会被 HyperOS
