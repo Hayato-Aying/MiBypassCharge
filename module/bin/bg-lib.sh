@@ -524,25 +524,6 @@ notify_via_app() {
   return 1
 }
 
-# 通知到底在不在通知栏里 —— 只在 App 通道「无输出」这种不确定的情况下才调。
-#
-# 为什么要它：provider 的 call() 是**同步执行完 NotifyReceiver.handle() 才返回 Bundle**
-# 的，所以「content 一点输出都没有」只说明 content 这个进程没拿到返回值
-# （Binder 超时 / App 被 freezer 冻住），通知本身往往已经落到通知栏了。
-# 这时候若按失败回落 shell 通道，用户就看到两条：App 一条 + com.android.shell 一条，
-# 后者本机还撤不掉（见 hide_ui）。2026-12-17 用户报「不光 app 通知，shell 也通知了」
-# 就是这条路径，日志里对应这一对：
-#   notify: App 通道失败 retry (content 无输出（App 可能被冻结）)
-#   notify: App 通道两次都失败，回落 shell（本条无按钮）
-#
-# 判据用文案而不是 id：通知 id 固定 19778 且同 id 覆盖，光看「有这条通知」
-# 分不清是这次刚发的还是上一轮的残留。
-# 代价约 200~270ms，只在异常路径上付；正常路径 content 一次就回 ok=true，不查。
-ntf_present() {
-  dumpsys notification --noredact 2>/dev/null \
-    | grep -qF "android.text=String ($1)"
-}
-
 # shell 通道：不依赖 App 进程，任何时候都发得出去。
 # 两个坑：① root（uid 0）直接 cmd notification post 会被 HyperOS 静默丢弃，要降到 shell(2000)；
 #        ② 这条通知归 com.android.shell，图标是系统灰图，而且当前 ROM 的 cmd notification
@@ -585,33 +566,37 @@ notify() {
   #   ①失败先重试一次（provider 冷启动/刚被 force-stop 时偶发超时，重试基本能过）；
   #   ②仍然失败才落 shell 通道，并把真实报错写进日志。
   if tile_installed; then
-    if notify_via_app "$1" "$2"; then
-      return 0
-    fi
-    # $_NVR 为空是重要信号，不要让它显示成一对空括号：
-    # content 一点输出都没有就返回，通常意味着 App 进程被 freezer 冻住、
-    # Binder 调用卡到超时（实测 oom 从 -900 掉回 905 时就是这个现象，
-    # 根因是 bg-tile-keep.sh 的 pidof 认不到进程、保活失效）。
+    # 必须显式接返回码：写 `if notify_via_app ...; then` 会把 return 2（不知道）
+    # 和 return 1（真失败）一起丢进 else 分支，三态当场退化成两态 ——
+    # 2026-12-17 用户报「偶尔还是有双通知」就是这么来的。
+    notify_via_app "$1" "$2"
+    _nrc=$?
+    case "$_nrc" in
+      0) return 0 ;;
+      2)
+        # 无回执 ≠ 失败。provider 的 call() 是同步执行完 NotifyReceiver.handle()
+        # 才返回 Bundle 的，所以「content 一点输出都没有」只说明这个进程没拿到
+        # 返回值（Binder 超时 / App 被 freezer 冻住），通知本身往往已经落到栏里。
+        # 以前这里靠 dumpsys 快照核实，但快照与 nm.notify() 之间有可见性时间窗口，
+        # 没赶上就判「不在」→ 重试/回落 → 多一条 shell 通知（本机撤不掉）。
+        # 现在一律按「已发出」处理：宁可漏一条，也不多发一条。
+        logi "notify: App 通道无回执，按已发出处理，不重试不回落"
+        return 0
+        ;;
+    esac
+    # 走到这里是 _nrc=1：App 通道明确报错（没装 provider / 被拒 / 抛异常），
+    # 这种才是真失败，$_NVR 里带着真实报错，重试一次再决定。
     _why=$_NVR
-    [ -n "$_why" ] || _why="content 无输出（App 可能被冻结）"
-    # 先核实通知是不是其实已经进通知栏了（见 ntf_present 的注释）：
-    # 已经在，就既不用重试也不用回落 —— 重试会再发一次、回落会多一条 shell 的。
-    if ntf_present "$1"; then
-      logi "notify: App 通道无回执但通知已在栏内，不重试不回落 ($_why)"
-      return 0
-    fi
+    [ -n "$_why" ] || _why="content 报错但无输出"
     logi "notify: App 通道失败 retry ($_why)"
-    if notify_via_app "$1" "$2"; then
-      logi "notify: App 通道重试成功"
-      return 0
-    fi
+    notify_via_app "$1" "$2"
+    _nrc=$?
+    case "$_nrc" in
+      0) logi "notify: App 通道重试成功"; return 0 ;;
+      2) logi "notify: App 通道重试无回执，按已发出处理，不回落"; return 0 ;;
+    esac
     _why2=$_NVR
-    [ -n "$_why2" ] || _why2="content 无输出（App 可能被冻结）"
-    # 重试同样可能「发到了但没回执」，回落前再确认一次。
-    if ntf_present "$1"; then
-      logi "notify: App 通道重试无回执但通知已在栏内，不回落 ($_why2)"
-      return 0
-    fi
+    [ -n "$_why2" ] || _why2="content 报错但无输出"
     logi "notify: App 通道两次都失败，回落 shell（本条无按钮）($_why2)"
   else
     logi "notify: 磁贴 App 未安装，直接走 shell 通道（无按钮）"
